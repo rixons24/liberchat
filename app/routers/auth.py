@@ -1,115 +1,176 @@
-from datetime import datetime
+import json
+import logging
+from datetime import date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.deps import get_db, get_redis
-from app.core.security import create_access_token
+from app.core.deps import get_db, get_redis, get_current_user
 from app.core.rate_limit import limiter
-from app.config import settings
-from app.schemas.user import SignupStart, OtpVerify, SignupComplete, LoginRequest, LoginResponse
-from app.services import auth_service
+from app.core.security import create_access_token
 from app.models.user import User, UserStatus
+from app.schemas.user import (
+    LoginRequest, LoginResponse, OtpVerify, PasswordForgot, PasswordReset, SignupComplete, SignupStart,
+)
+from app.services import auth_service, sms
 
 router = APIRouter()
+log = logging.getLogger("liberchat.auth")
+
+
+def _pending_key(phone_number: str) -> str:
+    return f"pending_signup:{auth_service.hash_contact_ref(phone_number)}"
+
+
+async def _reserve(redis, phone_number: str) -> None:
+    try:
+        await auth_service.reserve_send(redis, phone_number)
+    except auth_service.TooManyCodes as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
 
 
 @router.post("/signup/start")
-@limiter.limit("3/minute")
+@limiter.limit("5/minute")
 async def signup_start(request: Request, payload: SignupStart, db: Session = Depends(get_db), redis=Depends(get_redis)):
     contact_hash = auth_service.hash_contact_ref(payload.phone_number)
 
     if auth_service.is_banned_contact_ref(db, contact_hash):
-        # Deliberately vague error — don't reveal ban-list logic to the caller
         raise HTTPException(status_code=400, detail="Unable to complete signup.")
 
-    if db.query(User).filter_by(contact_ref_hash=contact_hash).first():
-        raise HTTPException(status_code=400, detail="An account already exists for this number.")
-
-    if db.query(User).filter_by(handle=payload.handle).first():
+    existing = db.query(User).filter_by(contact_ref_hash=contact_hash).first()
+    if not existing and db.query(User).filter_by(handle=payload.handle).first():
         raise HTTPException(status_code=400, detail="Handle already taken.")
 
-    await auth_service.send_otp(redis, payload.phone_number)
-
-    # Stash pending signup data in Redis keyed by phone, consumed on OTP verify
-    await redis.set(
-        f"pending_signup:{payload.phone_number}",
-        payload.model_dump_json(),
-        ex=600,
-    )
-    return {"message": "OTP sent."}
+    await _reserve(redis, payload.phone_number)
+    try:
+        if existing:
+            # Same answer as for a new number. Saying "already registered" here
+            # would let anyone check whether a person they know uses the app.
+            await sms.send(
+                payload.phone_number,
+                "You already have a LiberChat account. Log in, or use 'Forgot password' if you need a new one.",
+            )
+        else:
+            await redis.set(
+                _pending_key(payload.phone_number),
+                json.dumps({
+                    "handle": payload.handle,
+                    "dob": payload.dob.isoformat(),
+                    "password_hash": auth_service.hash_password(payload.password),
+                }),
+                ex=auth_service.CODE_TTL_SECONDS,
+            )
+            await auth_service.send_code(redis, payload.phone_number, "signup")
+    except sms.SmsError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    return {"message": "Code sent."}
 
 
 @router.post("/signup/verify", response_model=SignupComplete)
 @limiter.limit("10/minute")
 async def signup_verify(request: Request, payload: OtpVerify, db: Session = Depends(get_db), redis=Depends(get_redis)):
-    ok = await auth_service.verify_otp(redis, payload.phone_number, payload.otp_code)
-    if not ok:
+    if not await auth_service.check_code(redis, payload.phone_number, "signup", payload.otp_code):
         raise HTTPException(status_code=400, detail="Invalid or expired code.")
 
-    pending_raw = await redis.get(f"pending_signup:{payload.phone_number}")
-    if pending_raw is None:
+    raw = await redis.get(_pending_key(payload.phone_number))
+    if raw is None:
         raise HTTPException(status_code=400, detail="Signup session expired, please start again.")
+    pending = json.loads(raw)
 
-    pending = SignupStart.model_validate_json(pending_raw)
-    contact_hash = auth_service.hash_contact_ref(pending.phone_number)
-
+    now = datetime.utcnow()
     user = User(
-        handle=pending.handle,
-        contact_ref_hash=contact_hash,
-        dob_attested=datetime.combine(pending.dob, datetime.min.time()),
-        age_gate_accepted_at=datetime.utcnow(),
-        phone_verified_at=datetime.utcnow(),
-        password_hash=auth_service.hash_password(pending.password),
+        handle=pending["handle"],
+        contact_ref_hash=auth_service.hash_contact_ref(payload.phone_number),
+        dob_attested=datetime.combine(date.fromisoformat(pending["dob"]), datetime.min.time()),
+        age_gate_accepted_at=now,
+        phone_verified_at=now,
+        password_hash=pending["password_hash"],
     )
     db.add(user)
-    db.commit()
-    db.refresh(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="That handle was just taken. Please start again with another one.")
+    await redis.delete(_pending_key(payload.phone_number))
 
-    await redis.delete(f"pending_signup:{pending.phone_number}")
-
-    token = create_access_token(str(user.id))
-    return SignupComplete(user_id=str(user.id), handle=user.handle, phone_verified=True, access_token=token)
+    return SignupComplete(
+        user_id=str(user.id), handle=user.handle, phone_verified=True,
+        access_token=create_access_token(str(user.id), user.token_version),
+    )
 
 
 @router.post("/login", response_model=LoginResponse)
 @limiter.limit("10/minute")
-async def login(request: Request, payload: LoginRequest, db: Session = Depends(get_db)):
+async def login(request: Request, payload: LoginRequest, db: Session = Depends(get_db), redis=Depends(get_redis)):
     contact_hash = auth_service.hash_contact_ref(payload.phone_number)
-    user = db.query(User).filter_by(contact_ref_hash=contact_hash).first()
 
-    # Deliberately identical error for "no such user" and "wrong password"
-    # so login can't be used to enumerate registered phone numbers.
-    if not user or not auth_service.verify_password(payload.password, user.password_hash):
+    # Per-account limit too, so guesses can't be spread over many addresses.
+    fails_key = f"login_fails:{contact_hash}"
+    if int(await redis.get(fails_key) or 0) >= 10:
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again in 15 minutes, or reset your password.")
+
+    user = db.query(User).filter_by(contact_ref_hash=contact_hash).first()
+    if not auth_service.verify_password_or_dummy(payload.password, user.password_hash if user else None):
+        await redis.incr(fails_key)
+        await redis.expire(fails_key, 900)
         raise HTTPException(status_code=401, detail="Invalid phone number or password.")
+    await redis.delete(fails_key)
 
     if user.status == UserStatus.banned:
         raise HTTPException(status_code=403, detail="This account has been banned.")
 
     user.last_seen_at = datetime.utcnow()
     db.commit()
+    return LoginResponse(
+        user_id=str(user.id), handle=user.handle,
+        access_token=create_access_token(str(user.id), user.token_version),
+    )
 
-    token = create_access_token(str(user.id))
-    return LoginResponse(user_id=str(user.id), handle=user.handle, access_token=token)
+
+@router.get("/me")
+async def me(current_user: User = Depends(get_current_user)):
+    return {"user_id": str(current_user.id), "handle": current_user.handle, "status": current_user.status}
 
 
-@router.get("/debug/otp/{phone_number}")
+async def _send_reset_code(redis, phone_number: str) -> None:
+    try:
+        await auth_service.send_code(redis, phone_number, "reset")
+    except sms.SmsError:
+        pass  # already logged by the SMS service
+
+
+@router.post("/password/forgot")
+@limiter.limit("5/minute")
+async def password_forgot(
+    request: Request, payload: PasswordForgot, background: BackgroundTasks,
+    db: Session = Depends(get_db), redis=Depends(get_redis),
+):
+    await _reserve(redis, payload.phone_number)
+    contact_hash = auth_service.hash_contact_ref(payload.phone_number)
+    user = db.query(User).filter_by(contact_ref_hash=contact_hash).first()
+    if user and user.status != UserStatus.banned:
+        # Sent after the response, so its timing doesn't reveal the account.
+        background.add_task(_send_reset_code, redis, payload.phone_number)
+    return {"message": "If that number has an account, a code is on its way."}
+
+
+@router.post("/password/reset", response_model=LoginResponse)
 @limiter.limit("10/minute")
-async def debug_get_otp(request: Request, phone_number: str, redis=Depends(get_redis)):
-    """
-    TEMPORARY, TESTING ONLY. Returns the current OTP for a phone number so
-    signup can be tested before a real SMS provider is wired up.
+async def password_reset(request: Request, payload: PasswordReset, db: Session = Depends(get_db), redis=Depends(get_redis)):
+    if not await auth_service.check_code(redis, payload.phone_number, "reset", payload.code):
+        raise HTTPException(status_code=400, detail="Invalid or expired code.")
+    contact_hash = auth_service.hash_contact_ref(payload.phone_number)
+    user = db.query(User).filter_by(contact_ref_hash=contact_hash).first()
+    if not user or user.status == UserStatus.banned:
+        raise HTTPException(status_code=400, detail="Invalid or expired code.")
 
-    Gated behind DEBUG_OTP_ENDPOINT_ENABLED, which defaults to false/unset.
-    This must never be enabled in a real deployment — retrieving OTPs
-    without owning the phone number entirely defeats phone verification
-    as a security measure. Delete this endpoint once SMS_PROVIDER_API_KEY
-    is set and confirmed working.
-    """
-    if not settings.debug_otp_endpoint_enabled:
-        raise HTTPException(status_code=404, detail="Not found.")
-
-    otp = await redis.get(f"otp:{phone_number}")
-    if otp is None:
-        raise HTTPException(status_code=404, detail="No pending OTP for this number.")
-    return {"phone_number": phone_number, "otp_code": otp.decode() if isinstance(otp, bytes) else otp}
+    user.password_hash = auth_service.hash_password(payload.new_password)
+    user.token_version += 1  # signs out every existing session
+    db.commit()
+    await redis.delete(f"login_fails:{contact_hash}")
+    return LoginResponse(
+        user_id=str(user.id), handle=user.handle,
+        access_token=create_access_token(str(user.id), user.token_version),
+    )

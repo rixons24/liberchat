@@ -11,7 +11,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon-192.png">
 <link rel="icon" href="icon-192.png">
-<title>LiberChat — Working Prototype</title>
+<title>LiberChat</title>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {
@@ -105,7 +105,7 @@
   .modal { background:var(--surface); border:1px solid var(--line); width:100%; padding:20px 16px; display:flex; flex-direction:column; gap:10px; max-width:420px; max-height:80vh; overflow-y:auto; }
   .reason-btn { text-align:left; padding:12px 16px; min-height:44px; border:1px solid var(--line); font-family:'Inter'; font-size:14px; background:var(--input-bg); }
   .reason-btn.tier1 { border-color:var(--danger); }
-  .toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:var(--ink); color:var(--surface); font-family:'IBM Plex Mono',monospace; font-size:11px; letter-spacing:0.06em; text-transform:uppercase; padding:12px 18px; z-index:70; }
+  .toast { position:fixed; bottom:88px; max-width:calc(100% - 32px); left:50%; transform:translateX(-50%); background:var(--ink); color:var(--surface); font-family:'IBM Plex Mono',monospace; font-size:11px; letter-spacing:0.06em; text-transform:uppercase; padding:12px 18px; z-index:70; }
   .empty { text-align:center; padding:40px 20px; color:var(--muted); font-size:13px; grid-column: 1 / -1; }
 </style>
 </head>
@@ -113,15 +113,14 @@
 <div id="root" class="app"></div>
 
 <script>
-// ---------- Mock state ----------
+// ---------- State ----------
 const state = {
   screen: "landing",       // landing | gate | signup | otp | login | feed | thread | mod | adminLogin
   gateChecked: false,
   activeThreadId: null,
-  toast: null,
   viewerMedia: null,       // { id, type, viewCount, consumed }
   reportModalOpen: false,
-  reportTarget: null,      // { reportedUserId, postId?, threadId? }
+  reportTarget: null,      // { postId } or { threadId }
   composeModalOpen: false,
   modTab: "queue",         // queue | audit | users | admins
   modSelectedReportId: null,
@@ -147,42 +146,56 @@ const state = {
   unreadCount: 0,
   darkMode: localStorage.getItem("liberchat_dark_mode") === "true",
   profileMenuOpen: false,
+  myHandle: null,
+  blockedPeople: null,
+  mediaTypes: [],          // what the server accepts right now
+  drafts: {},              // unsent text per conversation
+  resetPhone: null,
+  modEvidence: [],
   audioRecording: false,
   audioRecorder: null,
   audioChunks: [],
   recordedAudioBlob: null,
 };
 
-// ---------- Real backend wiring ----------
-// Point this at your deployed API. Auth/posts now hit the real FastAPI
-// backend built earlier in this project — DM/media still run on local
-// mock state pending websocket + upload wiring (noted inline below).
-const urlParams = new URLSearchParams(window.location.search);
-const API_BASE = urlParams.get("api")
-  || localStorage.getItem("liberchat_api_base")
-  || "http://localhost:8000";
-if (urlParams.get("api")) localStorage.setItem("liberchat_api_base", urlParams.get("api"));
+// ---------- API ----------
+// Fixed in the code on purpose. If a link could change it, someone could
+// send a link that passes people's logins to their own server.
+const API_BASE = ["localhost", "127.0.0.1"].includes(window.location.hostname)
+  ? "http://localhost:8000"
+  : "https://liberchat-api.onrender.com";
+
+// The server sends UTC times without a time zone marker.
+function utc(value) {
+  return new Date(/(Z|[+-]\d\d:?\d\d)$/.test(value) ? value : value + "Z");
+}
 
 async function api(path, { method = "GET", body, token, isFormData = false } = {}) {
   const headers = {};
   if (!isFormData) headers["Content-Type"] = "application/json";
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
-  const resp = await fetch(`${API_BASE}${path}`, {
-    method,
-    headers,
-    body: body ? (isFormData ? body : JSON.stringify(body)) : undefined,
-  });
+  let resp;
+  try {
+    resp = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers,
+      body: body ? (isFormData ? body : JSON.stringify(body)) : undefined,
+    });
+  } catch (_) {
+    throw new Error("Can't reach LiberChat. Check your connection, or try again in a minute.");
+  }
 
   let data = null;
   try { data = await resp.json(); } catch (_) { /* no body */ }
 
   if (!resp.ok) {
-    if (resp.status === 401 && token) {
-      clearSession();
-      showToast("Your session expired — please log in again.");
+    if (resp.status === 401 && token && token === state.adminToken) signOutAdmin();
+    else if (resp.status === 401 && token && token === state.authToken) clearSession();
+    let detail = `Request failed (${resp.status})`;
+    if (data && data.detail) {
+      detail = Array.isArray(data.detail) ? data.detail[0].msg.replace(/^Value error, /, "") : data.detail;
     }
-    const detail = data && data.detail ? (Array.isArray(data.detail) ? data.detail[0].msg : data.detail) : `Request failed (${resp.status})`;
     throw new Error(detail);
   }
   return data;
@@ -193,9 +206,7 @@ async function api(path, { method = "GET", body, token, isFormData = false } = {
 // https://signal.org/docs/specifications/doubleratchet/
 //
 // Simplification vs full Signal Protocol: initial handshake uses a
-// single ECDH exchange instead of X3DH (no prekey bundles / offline
-// handshake — our threads only start when both parties are reachable
-// via the backend). From the initial root key onward this is a
+// single ECDH exchange instead of X3DH. From the initial root key onward this is a
 // faithful Double Ratchet: DH ratchet steps + symmetric-key chain
 // ratcheting per message, giving real forward secrecy and
 // post-compromise recovery. Tested standalone against 5 scenarios
@@ -340,7 +351,7 @@ async function rtDhRatchetStep(state, theirNewPublicKeyB64) {
   state.sendChainKey = sendChain;
 }
 
-async function rtRatchetEncrypt(state, plaintext) {
+async function rtRatchetEncrypt(state, plaintext, extraHeader = {}) {
   const [newChainKey, messageKey] = await rtKdfChainKey(state.sendChainKey);
   state.sendChainKey = newChainKey;
 
@@ -349,6 +360,7 @@ async function rtRatchetEncrypt(state, plaintext) {
     ratchetPub: senderPubB64,
     prevChainLen: state.previousSendChainLength,
     msgNum: state.sendMessageNumber,
+    ...extraHeader,
   };
   state.sendMessageNumber += 1;
 
@@ -408,12 +420,16 @@ const posts = [];
 // ---------- Helpers ----------
 function render() {
   const root = document.getElementById("root");
+  const typing = document.activeElement && document.activeElement.id === "composer-input";
   root.innerHTML = "";
+  if (typing) setTimeout(() => { const i = document.getElementById("composer-input"); if (i) i.focus(); });
   if (state.screen === "landing") root.appendChild(LandingScreen());
   if (state.screen === "gate") root.appendChild(GateScreen());
   if (state.screen === "signup") root.appendChild(SignupScreen());
   if (state.screen === "otp") root.appendChild(OtpScreen());
   if (state.screen === "login") root.appendChild(LoginScreen());
+  if (state.screen === "forgot") root.appendChild(ForgotScreen());
+  if (state.screen === "reset") root.appendChild(ResetScreen());
   if (state.screen === "feed") root.appendChild(FeedScreen());
   if (state.screen === "messages") root.appendChild(MessagesScreen());
   if (state.screen === "thread") root.appendChild(ThreadScreen());
@@ -424,7 +440,6 @@ function render() {
   if (state.composeModalOpen) root.appendChild(ComposeModal());
   if (state.attachModalOpen) root.appendChild(AttachMediaModal());
   if (state.profileMenuOpen) root.appendChild(ProfileMenu());
-  if (state.toast) root.appendChild(Toast());
 }
 
 function el(tag, props = {}, children = []) {
@@ -441,10 +456,14 @@ function el(tag, props = {}, children = []) {
   return e;
 }
 
+// Lives outside the app element, so showing one never redraws the page and
+// wipes what someone is typing.
+let toastTimer = null;
 function showToast(text) {
-  state.toast = text;
-  render();
-  setTimeout(() => { state.toast = null; render(); }, 2200);
+  document.querySelectorAll(".toast").forEach((t) => t.remove());
+  document.body.appendChild(el("div", { class: "toast", role: "status" }, text));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => document.querySelectorAll(".toast").forEach((t) => t.remove()), Math.max(2500, text.length * 55));
 }
 
 // ---------- Screens ----------
@@ -453,7 +472,7 @@ function LandingScreen() {
   const panel = el("div", { class: "panel", style: "padding:28px 20px; width:100%; display:flex; flex-direction:column; gap:16px; text-align:center;" });
 
   panel.appendChild(el("span", { class: "wordmark", style: "font-size:20px;" }, "Welcome to LiberChat"));
-  panel.appendChild(el("p", { style: "font-size:14px; color:#8C8A82; line-height:1.5;" },
+  panel.appendChild(el("p", { style: "font-size:14px; color:var(--muted); line-height:1.5;" },
     "Speak freely. Meet safely."));
 
   const signupBtn = el("button", { class: "btn-primary" }, "Sign up");
@@ -473,12 +492,13 @@ function GateScreen() {
   const points = [
     "You must be 18 or older to use LiberChat. Misrepresenting your age is a permanent ban.",
     "Identities are not verified beyond a phone number. Treat every stranger as unverified.",
-    "Never allowed, no exceptions: any sexual content involving minors, threats of violence, or non-consensual media. These are reported to law enforcement.",
+    "Never allowed, no exceptions: any sexual content involving minors, threats of violence, or non-consensual media. You will be banned, and we report child abuse material to the authorities.",
     "Not allowed: harassment, hate speech, doxxing, impersonation, solicitation of commercial sex, spam, or scams.",
     "No political content of any kind — no campaigning, party affiliation, political commentary, or election-related posts. This platform is for personal connection, not political discussion.",
     "Meeting in person is your decision and your risk. Meet public first, tell a friend where you're going.",
     "Report anything uncomfortable in two taps, from any post or message. Safety reports are reviewed first, before anything else in the queue.",
     "We do not tell a reported user who reported them.",
+    "Text messages are end-to-end encrypted, so we can't read them. If you report a conversation, a readable copy of it from your screen goes to our moderators.",
     "Phone verification is required at signup — this is what lets us block repeat abuse and keep the platform accountable.",
   ];
 
@@ -521,15 +541,33 @@ function saveSession(token) {
   localStorage.setItem("liberchat_auth_token", token);
 }
 
+function startApp(resp) {
+  saveSession(resp.access_token);
+  state.myHandle = resp.handle || null;
+  state.pendingSignup = null;
+  state.resetPhone = null;
+  state.screen = "feed";
+  render();
+  prepareEncryption();
+  loadFeed();
+  loadThreads();
+}
+
 function clearSession() {
-  state.authToken = null;
+  closeSocket();
+  posts.length = 0;
+  Object.assign(state, {
+    authToken: null, myHandle: null, blockedPeople: null, activeThread: null, threads: [], unreadCount: 0,
+    drafts: {}, viewerMedia: null, viewerSignedUrl: null, profileMenuOpen: false, composeModalOpen: false,
+    attachModalOpen: false, reportModalOpen: false, screen: "landing",
+  });
   localStorage.removeItem("liberchat_auth_token");
-  state.screen = "gate";
   render();
 }
+
 function field(type, placeholder, extra = {}) {
   const input = el("input", { type, placeholder, ...extra });
-  input.style.cssText = "font-family:'Inter'; font-size:16px; padding:12px 16px; min-height:44px; border:1px solid #C9C7BC; background:#fff; width:100%;";
+  input.style.cssText = "font-family:'Inter'; font-size:16px; padding:12px 16px; min-height:44px; border:1px solid var(--line); background:var(--input-bg); color:var(--ink); width:100%;";
   return input;
 }
 
@@ -539,12 +577,12 @@ function SignupScreen() {
   panel.appendChild(el("span", { class: "label" }, "Create account"));
 
   const phone = field("tel", "Phone number, e.g. +255700000000");
-  const handle = field("text", "Handle — how others see you");
-  const dob = field("date", "Date of birth");
-  const password = field("password", "Password (12+ characters)");
+  const handle = field("text", "Handle — letters, numbers, _ or .");
+  const dob = field("date", "Date of birth", { "aria-label": "Date of birth" });
+  const password = field("password", "Password (8+ characters)");
   [phone, handle, dob, password].forEach((f) => panel.appendChild(f));
 
-  const errorMsg = el("span", { class: "label", style: "color:#B23B2E; display:none;" }, "");
+  const errorMsg = el("span", { class: "label", style: "color:var(--danger); display:none;" }, "");
   panel.appendChild(errorMsg);
 
   const submit = el("button", { class: "btn-primary" }, "Send verification code");
@@ -587,13 +625,13 @@ function OtpScreen() {
   const wrap = el("div", { style: "flex:1; display:flex; align-items:center; padding:24px;" });
   const panel = el("div", { class: "panel", style: "padding:20px; width:100%; display:flex; flex-direction:column; gap:10px;" });
   panel.appendChild(el("span", { class: "label" }, "Enter verification code"));
-  panel.appendChild(el("p", { style: "font-size:13px; color:#8C8A82;" },
-    `A code was sent to ${state.pendingSignup.phoneNumber}.`));
+  panel.appendChild(el("p", { style: "font-size:13px; color:var(--muted);" },
+    `We sent a text to ${state.pendingSignup.phoneNumber}. If you already have an account, it says so instead of giving a code.`));
 
   const code = field("text", "6-digit code");
   panel.appendChild(code);
 
-  const errorMsg = el("span", { class: "label", style: "color:#B23B2E; display:none;" }, "");
+  const errorMsg = el("span", { class: "label", style: "color:var(--danger); display:none;" }, "");
   panel.appendChild(errorMsg);
 
   const submit = el("button", { class: "btn-primary" }, "Verify");
@@ -604,12 +642,7 @@ function OtpScreen() {
         method: "POST",
         body: { phone_number: state.pendingSignup.phoneNumber, otp_code: code.value.trim() },
       });
-      saveSession(resp.access_token);
-      state.pendingSignup = null;
-      state.screen = "feed";
-      render();
-      loadFeed();
-      loadThreads();
+      startApp(resp);
     } catch (e) {
       errorMsg.textContent = e.message;
       errorMsg.style.display = "block";
@@ -617,8 +650,63 @@ function OtpScreen() {
   });
   panel.appendChild(submit);
 
+  const backLink = el("button", { class: "btn-ghost", style: "margin-top:8px;" }, "← Back");
+  backLink.addEventListener("click", () => { state.screen = "signup"; render(); });
+  panel.appendChild(backLink);
+
   wrap.appendChild(panel);
   return wrap;
+}
+
+// Shared layout for the two password reset steps.
+function AuthForm(title, note, fields, buttonText, onSubmit, backTo) {
+  const wrap = el("div", { style: "flex:1; display:flex; align-items:center; padding:24px;" });
+  const panel = el("div", { class: "panel", style: "padding:20px; width:100%; display:flex; flex-direction:column; gap:10px;" });
+  panel.appendChild(el("span", { class: "label" }, title));
+  panel.appendChild(el("p", { style: "font-size:13px; color:var(--muted); line-height:1.5;" }, note));
+  fields.forEach((f) => panel.appendChild(f));
+  const errorMsg = el("span", { class: "label", style: "color:var(--danger); display:none;" }, "");
+  panel.appendChild(errorMsg);
+  const submit = el("button", { class: "btn-primary" }, buttonText);
+  submit.addEventListener("click", async () => {
+    errorMsg.style.display = "none";
+    submit.disabled = true;
+    try { await onSubmit(); }
+    catch (e) {
+      errorMsg.textContent = e.message;
+      errorMsg.style.display = "block";
+      submit.disabled = false;
+    }
+  });
+  panel.appendChild(submit);
+  const back = el("button", { class: "btn-ghost" }, "← Back");
+  back.addEventListener("click", () => { state.screen = backTo; render(); });
+  panel.appendChild(back);
+  wrap.appendChild(panel);
+  return wrap;
+}
+
+function ForgotScreen() {
+  const phone = field("tel", "Phone number");
+  return AuthForm("Reset password", "Enter your phone number and we'll text you a code.", [phone], "Send code", async () => {
+    await api("/auth/password/forgot", { method: "POST", body: { phone_number: phone.value.trim() } });
+    state.resetPhone = phone.value.trim();
+    state.screen = "reset";
+    render();
+  }, "login");
+}
+
+function ResetScreen() {
+  const code = field("text", "6-digit code", { inputmode: "numeric", autocomplete: "one-time-code" });
+  const password = field("password", "New password (8+ characters)", { autocomplete: "new-password" });
+  return AuthForm("Choose a new password",
+    "If that number has an account, a code is on its way. Saving a new password signs you out everywhere else.",
+    [code, password], "Save and log in", async () => {
+      startApp(await api("/auth/password/reset", {
+        method: "POST",
+        body: { phone_number: state.resetPhone, code: code.value.trim(), new_password: password.value },
+      }));
+    }, "forgot");
 }
 
 function LoginScreen() {
@@ -631,7 +719,7 @@ function LoginScreen() {
   panel.appendChild(phone);
   panel.appendChild(password);
 
-  const errorMsg = el("span", { class: "label", style: "color:#B23B2E; display:none;" }, "");
+  const errorMsg = el("span", { class: "label", style: "color:var(--danger); display:none;" }, "");
   panel.appendChild(errorMsg);
 
   const submit = el("button", { class: "btn-primary" }, "Log in");
@@ -642,17 +730,17 @@ function LoginScreen() {
         method: "POST",
         body: { phone_number: phone.value.trim(), password: password.value },
       });
-      saveSession(resp.access_token);
-      state.screen = "feed";
-      render();
-      loadFeed();
-      loadThreads();
+      startApp(resp);
     } catch (e) {
       errorMsg.textContent = e.message;
       errorMsg.style.display = "block";
     }
   });
   panel.appendChild(submit);
+
+  const forgot = el("button", { class: "btn-ghost" }, "Forgot password");
+  forgot.addEventListener("click", () => { state.screen = "forgot"; render(); });
+  panel.appendChild(forgot);
 
   const backLink = el("button", { class: "btn-ghost", style: "margin-top:8px;" }, "← Back");
   backLink.addEventListener("click", () => { state.screen = "landing"; render(); });
@@ -666,7 +754,7 @@ async function loadFeed() {
   render();
   try {
     const data = await api("/posts/feed", { token: state.authToken });
-    posts.length = 0; // clear mock seed data, replace with real posts
+    posts.length = 0;
     data.forEach((p) => {
       posts.push({
         id: p.id,
@@ -674,7 +762,7 @@ async function loadFeed() {
         body: p.body_text,
         location: p.location_label || "NO LOCATION SET",
         tags: p.intent_tags && p.intent_tags.length ? p.intent_tags : ["OTHER"],
-        authorId: p.author_id,
+        isMine: p.is_mine,
       });
     });
   } catch (e) {
@@ -692,105 +780,75 @@ function decodeJwtSub(token) {
   } catch (_) { return null; }
 }
 
-let activeSocket = null;
+// ---------- Encrypted conversations ----------
+//
+// Everything saved in this browser is kept per account, so two people
+// sharing a device never share keys or see each other's messages.
 
-function loadLocalMessages(threadId) {
-  const cached = localStorage.getItem(`liberchat_messages_${threadId}`);
-  return cached ? JSON.parse(cached) : [];
+function myUserId() { return decodeJwtSub(state.authToken); }
+function storeKey(name) { return `lc:${myUserId()}:${name}`; }
+function readStore(name, fallback) {
+  try {
+    const raw = localStorage.getItem(storeKey(name));
+    return raw === null ? fallback : JSON.parse(raw);
+  } catch (_) { return fallback; }
+}
+function writeStore(name, value) { localStorage.setItem(storeKey(name), JSON.stringify(value)); }
+
+function eraseThisAccountFromDevice() {
+  const prefix = `lc:${myUserId()}:`;
+  Object.keys(localStorage).filter((k) => k.startsWith(prefix)).forEach((k) => localStorage.removeItem(k));
 }
 
-function appendLocalMessage(threadId, msg) {
-  const existing = loadLocalMessages(threadId);
-  existing.push(msg);
-  localStorage.setItem(`liberchat_messages_${threadId}`, JSON.stringify(existing));
+// Reading and saving a conversation's keys must never overlap, including
+// between two open tabs. A key used twice or lost makes messages unreadable.
+const lockChains = {};
+function withThreadLock(threadId, fn) {
+  if (navigator.locks) return navigator.locks.request(storeKey(`lock:${threadId}`), fn);
+  const run = (lockChains[threadId] || Promise.resolve()).then(fn, fn);
+  lockChains[threadId] = run.catch(() => {});
+  return run;
 }
 
-async function mapMessage(m, isFromEvent, threadId) {
-  const senderId = m.sender_id;
-  const createdAt = m.created_at;
-  const rawId = isFromEvent ? m.message_id : m.id;
-  const isMine = senderId === decodeJwtSub(state.authToken);
-
-  let text = m.ciphertext;
-  let decryptFailed = false;
-
-  if (m.ciphertext && threadId && threadRatchetStates[threadId]) {
-    try {
-      const envelope = JSON.parse(m.ciphertext);
-      if (envelope.header && envelope.iv && envelope.ciphertext) {
-        text = await rtRatchetDecrypt(threadRatchetStates[threadId], envelope.header, envelope.iv, envelope.ciphertext);
-        saveRatchetState(threadId, threadRatchetStates[threadId]);
-      }
-    } catch (e) {
-      // Real forward-secrecy consequence, not a bug: once the ratchet has
-      // advanced past a message key, it's gone by design - the message
-      // key was discarded after first use. This happens when a message
-      // was never seen live and isn't in the local plaintext cache
-      // (e.g. history that predates this device's cache, or cache was
-      // cleared). There is no way to recover it - that's the point.
-      text = "[Encrypted message not available on this device]";
-      decryptFailed = true;
-    }
-  }
-
-  return {
-    id: rawId,
-    from: isMine ? "me" : "them",
-    text,
-    decryptFailed,
-    time: new Date(createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    media: m.media_id ? {
-      id: m.media_id,
-      type: m.media_info?.type || "image",
-      nsfw: m.media_info?.nsfw || false,
-      nsfwAcknowledged: !(m.media_info?.nsfw),
-      consumed: m.media_info?.consumed || false,
-      viewCount: 0,
-    } : null,
-  };
-}
-
-// ---------- Identity key + per-thread ratchet session management ----------
-
-let cachedMyIdentityKeyPair = null;
-
-async function ensureMyIdentityKey() {
-  if (cachedMyIdentityKeyPair) return cachedMyIdentityKeyPair;
-
-  const stored = localStorage.getItem("liberchat_identity_privkey_jwk");
-  if (stored) {
-    const jwk = JSON.parse(stored);
+async function loadIdentity() {
+  const jwk = readStore("identity", null);
+  if (jwk) {
     const privateKey = await rtImportPrivateKeyJwk(jwk);
-    const publicJwk = { ...jwk };
-    delete publicJwk.d;
+    const { d, ...publicJwk } = jwk;
     publicJwk.key_ops = [];
     const publicKey = await subtleCrypto.importKey("jwk", publicJwk, { name: "ECDH", namedCurve: "P-256" }, true, []);
-    cachedMyIdentityKeyPair = { privateKey, publicKey };
-    return cachedMyIdentityKeyPair;
+    return { privateKey, publicKey, pubB64: await rtExportPublicKeyRaw(publicKey) };
   }
-
   const pair = await rtGenerateKeyPair();
-  const jwk = await rtExportPrivateKeyJwk(pair.privateKey);
-  localStorage.setItem("liberchat_identity_privkey_jwk", JSON.stringify(jwk));
-  cachedMyIdentityKeyPair = pair;
+  writeStore("identity", await rtExportPrivateKeyJwk(pair.privateKey));
+  return { ...pair, pubB64: await rtExportPublicKeyRaw(pair.publicKey) };
+}
 
-  const pubB64 = await rtExportPublicKeyRaw(pair.publicKey);
-  try {
-    await api("/dm/identity-key", { method: "POST", token: state.authToken, body: { public_key_b64: pubB64 } });
-  } catch (e) {
-    showToast("Could not publish encryption key: " + e.message);
-  }
+async function publishIdentity() {
+  const identity = await loadIdentity();
+  await api("/dm/identity-key", { method: "POST", token: state.authToken, body: { public_key_b64: identity.pubB64 } });
+  return identity;
+}
 
-  return cachedMyIdentityKeyPair;
+// Published at every login, so people can write to you before you have
+// opened a single conversation.
+async function prepareEncryption() {
+  try { await publishIdentity(); }
+  catch (e) { showToast("Couldn't set up encryption: " + e.message); }
+}
+
+async function fetchThreadKeys(threadId) {
+  const keys = await api(`/dm/thread/${threadId}/keys`, { token: state.authToken });
+  const identity = await loadIdentity();
+  if (keys.mine !== identity.pubB64) await publishIdentity(); // this device takes over
+  return { identity, theirs: keys.theirs };
 }
 
 async function serializeRatchetState(rState) {
-  const privJwk = await rtExportPrivateKeyJwk(rState.sendRatchetKeyPair.privateKey);
-  const pubB64 = await rtExportPublicKeyRaw(rState.sendRatchetKeyPair.publicKey);
-  return JSON.stringify({
+  return {
     rootKey: bytesToBase64(rState.rootKey),
-    sendPrivJwk: privJwk,
-    sendPubB64: pubB64,
+    sendPrivJwk: await rtExportPrivateKeyJwk(rState.sendRatchetKeyPair.privateKey),
+    sendPubB64: await rtExportPublicKeyRaw(rState.sendRatchetKeyPair.publicKey),
     recvRatchetPublicKeyB64: rState.recvRatchetPublicKeyB64,
     sendChainKey: rState.sendChainKey ? bytesToBase64(rState.sendChainKey) : null,
     recvChainKey: rState.recvChainKey ? bytesToBase64(rState.recvChainKey) : null,
@@ -798,157 +856,287 @@ async function serializeRatchetState(rState) {
     recvMessageNumber: rState.recvMessageNumber,
     previousSendChainLength: rState.previousSendChainLength,
     skippedMessageKeys: rState.skippedMessageKeys,
-  });
-}
-
-async function deserializeRatchetState(json) {
-  const obj = JSON.parse(json);
-  const privateKey = await rtImportPrivateKeyJwk(obj.sendPrivJwk);
-  const publicKey = await rtImportPublicKeyRaw(obj.sendPubB64);
-  return {
-    rootKey: base64ToBytes(obj.rootKey),
-    sendRatchetKeyPair: { privateKey, publicKey },
-    recvRatchetPublicKeyB64: obj.recvRatchetPublicKeyB64,
-    sendChainKey: obj.sendChainKey ? base64ToBytes(obj.sendChainKey) : null,
-    recvChainKey: obj.recvChainKey ? base64ToBytes(obj.recvChainKey) : null,
-    sendMessageNumber: obj.sendMessageNumber,
-    recvMessageNumber: obj.recvMessageNumber,
-    previousSendChainLength: obj.previousSendChainLength,
-    skippedMessageKeys: obj.skippedMessageKeys,
   };
 }
 
-function saveRatchetState(threadId, rState) {
-  serializeRatchetState(rState).then((json) => {
-    localStorage.setItem(`liberchat_ratchet_${threadId}`, json);
-  });
+async function deserializeRatchetState(obj) {
+  return {
+    ...obj,
+    rootKey: base64ToBytes(obj.rootKey),
+    sendRatchetKeyPair: {
+      privateKey: await rtImportPrivateKeyJwk(obj.sendPrivJwk),
+      publicKey: await rtImportPublicKeyRaw(obj.sendPubB64),
+    },
+    sendChainKey: obj.sendChainKey ? base64ToBytes(obj.sendChainKey) : null,
+    recvChainKey: obj.recvChainKey ? base64ToBytes(obj.recvChainKey) : null,
+    skippedMessageKeys: { ...obj.skippedMessageKeys },
+  };
 }
 
-const threadRatchetStates = {}; // in-memory cache: threadId -> ratchet state
+// A saved session: { ratchet, myPub, theirPub, started, seen }
+//   started  this side opened the session
+//   seen     opening keys already handled, so an old one can't reset the chat
+async function saveRatchetSession(threadId, session, rState) {
+  writeStore(`session:${threadId}`, { ...session, ratchet: await serializeRatchetState(rState) });
+}
 
-async function establishRatchetSession(threadId, otherUserId, isInitiator) {
-  const stored = localStorage.getItem(`liberchat_ratchet_${threadId}`);
-  if (stored) {
-    threadRatchetStates[threadId] = await deserializeRatchetState(stored);
-    return;
+async function encryptForThread(threadId, plaintext) {
+  const { identity, theirs } = await fetchThreadKeys(threadId);
+  if (!theirs) {
+    throw new Error("They haven't opened the app since signing up, so a private message can't reach them yet. Try again later.");
   }
-
-  const myKeys = await ensureMyIdentityKey();
-
-  let theirPubB64;
-  try {
-    const resp = await api(`/dm/identity-key/${otherUserId}`, { token: state.authToken });
-    theirPubB64 = resp.public_key_b64;
-  } catch (e) {
-    // Other user hasn't published a key yet (e.g. a very new account
-    // that hasn't opened the app since this feature shipped). Messages
-    // stay unencrypted for this thread until they do.
-    threadRatchetStates[threadId] = null;
-    return;
+  let session = readStore(`session:${threadId}`, null);
+  let rState;
+  if (session && session.myPub === identity.pubB64 && session.theirPub === theirs) {
+    rState = await deserializeRatchetState(session.ratchet);
+  } else {
+    // First message, or one of the two changed device: open a new session.
+    const shared = await rtDh(identity.privateKey, await rtImportPublicKeyRaw(theirs));
+    rState = await rtInitSession(shared, true, { theirIdentityPublicKeyB64: theirs });
+    session = { myPub: identity.pubB64, theirPub: theirs, started: true, seen: session ? session.seen : [] };
   }
+  // Marked as an opening message until the other side has answered.
+  const opening = session.started && rState.recvRatchetPublicKeyB64 === null;
+  const envelope = await rtRatchetEncrypt(rState, plaintext, opening ? { init: true } : {});
+  await saveRatchetSession(threadId, session, rState);
+  return envelope;
+}
 
-  const theirPub = await rtImportPublicKeyRaw(theirPubB64);
-  const sharedSecret = await rtDh(myKeys.privateKey, theirPub);
+async function decryptFromThread(threadId, envelope) {
+  const { header, iv, ciphertext } = envelope;
+  const session = readStore(`session:${threadId}`, null);
 
-  const rState = isInitiator
-    ? await rtInitSession(sharedSecret, true, { theirIdentityPublicKeyB64: theirPubB64 })
-    : await rtInitSession(sharedSecret, false, { myIdentityKeyPair: myKeys });
+  const belongsToSession = session && (
+    !header.init
+    || session.ratchet.recvRatchetPublicKeyB64 === header.ratchetPub
+    || `${header.ratchetPub}:${header.msgNum}` in session.ratchet.skippedMessageKeys
+  );
+  if (belongsToSession) {
+    // Work on a copy and save only on success, so a damaged message can't
+    // break the rest of the conversation.
+    const rState = await deserializeRatchetState(session.ratchet);
+    const text = await rtRatchetDecrypt(rState, header, iv, ciphertext);
+    await saveRatchetSession(threadId, session, rState);
+    return text;
+  }
+  if (!header.init) throw new Error("No session for this message.");
 
-  threadRatchetStates[threadId] = rState;
-  saveRatchetState(threadId, rState);
+  const { identity, theirs } = await fetchThreadKeys(threadId);
+  if (!theirs) throw new Error("Sender has no key.");
+  const shared = await rtDh(identity.privateKey, await rtImportPublicKeyRaw(theirs));
+  const rState = await rtInitSession(shared, false, { myIdentityKeyPair: identity });
+  const text = await rtRatchetDecrypt(rState, header, iv, ciphertext);
+
+  const seen = session ? session.seen : [];
+  if (seen.includes(header.ratchetPub)) return text;
+
+  // If both people wrote their first message at the same moment, both opened
+  // a session. The one who answered the post keeps theirs; the other adopts it.
+  const mineIsWaiting = session && session.started && session.ratchet.recvRatchetPublicKeyB64 === null
+    && session.myPub === identity.pubB64 && session.theirPub === theirs;
+  const iAnsweredThePost = state.activeThread && state.activeThread.id === threadId && state.activeThread.iAmUserA;
+  if (mineIsWaiting && iAnsweredThePost) return text;
+
+  await saveRatchetSession(threadId, {
+    myPub: identity.pubB64, theirPub: theirs, started: false, seen: [...seen, header.ratchetPub].slice(-50),
+  }, rState);
+  return text;
+}
+
+// ---------- Messages ----------
+
+function loadLocalMessages(threadId) { return readStore(`messages:${threadId}`, []); }
+
+function mediaFrom(m, isMine) {
+  if (!m.media_id) return null;
+  const info = m.media_info || {};
+  return {
+    id: m.media_id, type: info.type || "file", nsfw: !!info.nsfw,
+    nsfwAcknowledged: isMine || !info.nsfw, consumed: !!info.consumed, viewCount: info.view_count || 0,
+  };
+}
+
+// Turns one server message into a saved, readable one. Call inside the lock.
+// Each message is decrypted once: its key is destroyed afterwards.
+async function ingestMessage(threadId, m, messages) {
+  const known = messages.find((x) => x.id === m.id);
+  if (known) {
+    if (known.media && m.media_info) {
+      known.media.consumed = !!m.media_info.consumed;
+      known.media.viewCount = m.media_info.view_count || 0;
+    }
+    return known;
+  }
+  const isMine = m.sender_id === myUserId();
+  const entry = { id: m.id, from: isMine ? "me" : "them", text: null, createdAt: m.created_at, media: mediaFrom(m, isMine) };
+  if (m.ciphertext) {
+    try {
+      const envelope = JSON.parse(m.ciphertext);
+      if (isMine) {
+        const outbox = readStore("outbox", {});
+        if (!(envelope.iv in outbox)) throw new Error("Sent from another device.");
+        entry.text = outbox[envelope.iv];
+        delete outbox[envelope.iv];
+        writeStore("outbox", outbox);
+      } else {
+        entry.text = await decryptFromThread(threadId, envelope);
+      }
+    } catch (_) {
+      entry.text = isMine ? "[You sent this from another device]" : "[This message can't be read on this device]";
+      entry.decryptFailed = true;
+    }
+  }
+  messages.push(entry);
+  return entry;
+}
+
+let activeSocket = null;
+let activeSocketReady = null;
+const waitingForAck = {};
+
+function closeSocket() {
+  if (activeSocket) { activeSocket.onclose = null; activeSocket.close(); }
+  activeSocket = null;
+  activeSocketReady = null;
+  Object.values(waitingForAck).forEach((w) => w.reject(new Error("The connection closed before the message was confirmed.")));
 }
 
 function connectThreadSocket(threadId) {
-  if (activeSocket) activeSocket.close();
-  activeSocket = new WebSocket(`${API_BASE.replace("http", "ws")}/dm/ws/${threadId}?token=${state.authToken}`);
-  activeSocket.onmessage = async (event) => {
-    const data = JSON.parse(event.data);
-    const mapped = await mapMessage(data, true, threadId);
-    if (state.activeThread && state.activeThread.id === threadId) {
-      state.activeThread.messages.push(mapped);
-      render();
-    }
-    appendLocalMessage(threadId, mapped);
-  };
+  closeSocket();
+  const ws = new WebSocket(`${API_BASE.replace(/^http/, "ws")}/dm/ws/${threadId}`);
+  activeSocket = ws;
+  activeSocketReady = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Couldn't connect. Check your connection and try again.")), 8000);
+    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: state.authToken }));
+    ws.onclose = () => {
+      clearTimeout(timer);
+      reject(new Error("Couldn't connect to this conversation."));
+      if (activeSocket === ws) closeSocket();
+    };
+    ws.onmessage = async (event) => {
+      const data = JSON.parse(event.data);
+      if (data.type === "ready") { clearTimeout(timer); resolve(); return; }
+      if (data.type === "ack" && waitingForAck[data.client_id]) { waitingForAck[data.client_id].resolve(data); return; }
+      if (data.type === "error") {
+        if (waitingForAck[data.client_id]) waitingForAck[data.client_id].reject(new Error(data.detail));
+        else showToast(data.detail);
+        return;
+      }
+      if (data.type === "message") {
+        const messages = await withThreadLock(threadId, async () => {
+          const all = loadLocalMessages(threadId);
+          await ingestMessage(threadId, data, all);
+          writeStore(`messages:${threadId}`, all);
+          return all;
+        });
+        showMessages(threadId, messages);
+        api(`/dm/thread/${threadId}/read`, { method: "POST", token: state.authToken }).catch(() => {});
+      }
+      if (data.type === "media_viewed") {
+        const messages = await withThreadLock(threadId, async () => {
+          const all = loadLocalMessages(threadId);
+          const m = all.find((x) => x.media && x.media.id === data.media_id);
+          if (m) { m.media.consumed = true; m.media.viewCount = data.view_count; }
+          writeStore(`messages:${threadId}`, all);
+          return all;
+        });
+        showMessages(threadId, messages);
+      }
+    };
+  });
+  activeSocketReady.catch(() => {});
 }
 
-async function ensureSocketOpen(threadId) {
-  if (activeSocket && activeSocket.readyState === WebSocket.OPEN) return true;
-  // Render's free tier (and mobile browsers backgrounding a tab) can
-  // silently drop an idle websocket. Reconnect once before giving up,
-  // rather than immediately failing with "connection lost".
-  connectThreadSocket(threadId);
-  const start = Date.now();
-  while (activeSocket.readyState !== WebSocket.OPEN) {
-    if (Date.now() - start > 4000) return false;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return true;
+function showMessages(threadId, messages) {
+  if (!state.activeThread || state.activeThread.id !== threadId) return;
+  state.activeThread.messages = messages;
+  render();
+}
+
+// Sends and waits for the server to confirm. The text is kept until then, so
+// a dropped connection never loses it.
+async function sendToThread(threadId, { text = null, media = null }) {
+  if (!activeSocket || activeSocket.readyState > WebSocket.OPEN) connectThreadSocket(threadId);
+  await activeSocketReady;
+
+  const messages = await withThreadLock(threadId, async () => {
+    let ciphertext = null;
+    let iv = null;
+    if (text !== null) {
+      const envelope = await encryptForThread(threadId, text);
+      iv = envelope.iv;
+      ciphertext = JSON.stringify(envelope);
+      writeStore("outbox", { ...readStore("outbox", {}), [iv]: text });
+    }
+    const clientId = bytesToBase64(window.crypto.getRandomValues(new Uint8Array(12)));
+    let ack;
+    try {
+      ack = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("No confirmation from the server. Reopen the chat to check if it was sent.")), 10000);
+        waitingForAck[clientId] = {
+          resolve: (v) => { clearTimeout(timer); resolve(v); },
+          reject: (e) => { clearTimeout(timer); reject(e); },
+        };
+        if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+          waitingForAck[clientId].reject(new Error("The connection dropped. Please send it again."));
+          return;
+        }
+        activeSocket.send(JSON.stringify({ type: "message", client_id: clientId, ciphertext, media_id: media ? media.id : null }));
+      });
+    } finally {
+      delete waitingForAck[clientId];
+    }
+    if (iv) {
+      const outbox = readStore("outbox", {});
+      delete outbox[iv];
+      writeStore("outbox", outbox);
+    }
+    const all = loadLocalMessages(threadId);
+    all.push({ id: ack.id, from: "me", text, createdAt: ack.created_at, media });
+    writeStore(`messages:${threadId}`, all);
+    return all;
+  });
+  showMessages(threadId, messages);
 }
 
 async function openThread(postId) {
   try {
     const thread = await api("/dm/thread/start", { method: "POST", token: state.authToken, body: { post_id: postId } });
-    const myId = decodeJwtSub(state.authToken);
-    const otherUserId = thread.user_a_id === myId ? thread.user_b_id : thread.user_a_id;
-    const isInitiator = thread.user_a_id === myId; // whoever called thread/start sends first
-
-    await establishRatchetSession(thread.id, otherUserId, isInitiator);
-    await loadThreadIntoState(thread.id, otherUserId);
-
-    state.screenBeforeThread = "feed";
-    state.screen = "thread";
-    render();
+    await enterThread(thread, "feed");
   } catch (e) {
-    if (e.message && e.message.includes("own post")) {
-      showToast("This is your own post — check Messages for responses.");
-      state.screen = "messages";
-      loadThreads();
-      render();
-      return;
-    }
-    showToast("Could not open thread: " + e.message);
+    showToast(e.message);
   }
 }
 
 async function openExistingThread(threadId) {
   try {
-    const thread = await api(`/dm/thread/${threadId}`, { token: state.authToken });
-    const myId = decodeJwtSub(state.authToken);
-    const otherUserId = thread.user_a_id === myId ? thread.user_b_id : thread.user_a_id;
-    const isInitiator = thread.user_a_id === myId;
-
-    await establishRatchetSession(thread.id, otherUserId, isInitiator);
-    await loadThreadIntoState(thread.id, otherUserId);
-
-    state.screenBeforeThread = "messages";
-    state.screen = "thread";
-    render();
+    await enterThread(await api(`/dm/thread/${threadId}`, { token: state.authToken }), "messages");
   } catch (e) {
-    showToast("Could not open thread: " + e.message);
+    showToast(e.message);
   }
 }
 
-async function loadThreadIntoState(threadId, otherUserId) {
-  // Local plaintext cache first (always available, no decryption needed).
-  const cached = loadLocalMessages(threadId);
-  const cachedIds = new Set(cached.map((m) => m.id));
+async function enterThread(thread, cameFrom) {
+  state.activeThread = {
+    id: thread.id, handle: thread.other_user_handle, frozen: thread.frozen,
+    iAmUserA: thread.user_a_id === myUserId(), messages: loadLocalMessages(thread.id),
+  };
+  state.screenBeforeThread = cameFrom;
+  state.activeThread.messages = await syncThread(thread.id);
+  state.screen = "thread";
+  render();
+  if (!thread.frozen) connectThreadSocket(thread.id);
+}
 
-  // Diff against server history - only decrypt messages we haven't
-  // cached locally yet (new arrivals since this device last saw this
-  // thread). Anything already cached stays as-is; re-decrypting it would
-  // fail anyway since the ratchet has moved past those message keys.
-  const serverHistory = await api(`/dm/thread/${threadId}/messages`, { token: state.authToken });
-  const newOnes = serverHistory.filter((m) => !cachedIds.has(m.id));
-
-  for (const m of newOnes) {
-    const mapped = await mapMessage(m, false, threadId);
-    cached.push(mapped);
-    appendLocalMessage(threadId, mapped);
-  }
-
-  state.activeThread = { id: threadId, otherUserId, reported: false, messages: cached };
-  connectThreadSocket(threadId);
+function syncThread(threadId) {
+  return withThreadLock(threadId, async () => {
+    const history = await api(`/dm/thread/${threadId}/messages`, { token: state.authToken });
+    const messages = loadLocalMessages(threadId);
+    for (const m of history) await ingestMessage(threadId, m, messages);
+    messages.sort((a, b) => utc(a.createdAt) - utc(b.createdAt));
+    writeStore(`messages:${threadId}`, messages);
+    return messages;
+  });
 }
 
 async function loadThreads() {
@@ -980,7 +1168,7 @@ function FeedScreen() {
 
   posts.forEach((p) => {
     const card = el("div", { class: "post panel", style: "cursor:pointer;" });
-    card.addEventListener("click", () => openThread(p.id));
+    if (!p.isMine) card.addEventListener("click", () => openThread(p.id));
 
     card.appendChild(el("div", { class: "post-top" }, [
       el("span", { class: "label" }, `POST / ${p.code}`),
@@ -997,18 +1185,34 @@ function FeedScreen() {
     card.appendChild(tagsRow);
 
     const actionsRow = el("div", { style: "display:flex; gap:8px; padding-top:10px;" });
-    const respondBtn = el("button", { class: "btn-secondary", style: "flex:1;" }, "Respond");
-    respondBtn.addEventListener("click", (e) => { e.stopPropagation(); openThread(p.id); });
-    actionsRow.appendChild(respondBtn);
-
-    const reportBtn = el("button", { class: "btn-danger", style: "flex:1;" }, "Report");
-    reportBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      state.reportTarget = { reportedUserId: p.authorId, postId: p.id };
-      state.reportModalOpen = true;
-      render();
-    });
-    actionsRow.appendChild(reportBtn);
+    if (p.isMine) {
+      card.style.cursor = "default";
+      const deleteBtn = el("button", { class: "btn-ghost", style: "flex:1;" }, "Your post — take it down");
+      deleteBtn.addEventListener("click", async () => {
+        if (!confirm("Take this post down? Conversations you already have will stay open.")) return;
+        try {
+          await api(`/posts/${p.id}`, { method: "DELETE", token: state.authToken });
+          showToast("Post taken down");
+          loadFeed();
+        } catch (e) { showToast(e.message); }
+      });
+      actionsRow.appendChild(deleteBtn);
+    } else {
+      const respondBtn = el("button", { class: "btn-secondary", style: "flex:1;" }, "Respond");
+      respondBtn.addEventListener("click", (e) => { e.stopPropagation(); openThread(p.id); });
+      actionsRow.appendChild(respondBtn);
+      const reportBtn = el("button", { class: "btn-danger", style: "flex:1;" }, "Report");
+      reportBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.reportTarget = { postId: p.id };
+        state.reportModalOpen = true;
+        render();
+      });
+      actionsRow.appendChild(reportBtn);
+      const hideBtn = el("button", { class: "btn-ghost", style: "flex:1;" }, "Block");
+      hideBtn.addEventListener("click", (e) => { e.stopPropagation(); blockSomeone({ post_id: p.id }); });
+      actionsRow.appendChild(hideBtn);
+    }
 
     card.appendChild(actionsRow);
 
@@ -1028,13 +1232,18 @@ function Header(context, opts = {}) {
     back.addEventListener("click", opts.onBack);
     h.appendChild(back);
     h.appendChild(el("span", { class: "label" }, opts.title || ""));
+    const actions = el("div", { style: "display:flex; gap:8px;" });
+    const blockBtn = el("button", { class: "btn-ghost" }, "Block");
+    blockBtn.addEventListener("click", () => blockSomeone({ thread_id: state.activeThread.id }));
+    actions.appendChild(blockBtn);
     const reportBtn = el("button", { class: "btn-danger" }, "Report");
     reportBtn.addEventListener("click", () => {
-      state.reportTarget = { reportedUserId: state.activeThread.otherUserId, threadId: state.activeThread.id };
+      state.reportTarget = { threadId: state.activeThread.id };
       state.reportModalOpen = true;
       render();
     });
-    h.appendChild(reportBtn);
+    actions.appendChild(reportBtn);
+    h.appendChild(actions);
     return h;
   }
 
@@ -1061,8 +1270,8 @@ function Header(context, opts = {}) {
   messagesBtn.addEventListener("click", () => { state.screen = "messages"; render(); loadThreads(); });
   right.appendChild(messagesBtn);
 
-  const menuBtn = el("button", { class: "btn-ghost" }, "☰");
-  menuBtn.addEventListener("click", () => { state.profileMenuOpen = true; render(); });
+  const menuBtn = el("button", { class: "btn-ghost", "aria-label": "Menu" }, "☰");
+  menuBtn.addEventListener("click", () => { state.profileMenuOpen = true; render(); loadBlocked(); });
   right.appendChild(menuBtn);
 
   h.appendChild(right);
@@ -1086,32 +1295,65 @@ function ProfileMenu() {
   darkRow.appendChild(darkToggle);
   modal.appendChild(darkRow);
 
-  const handle = decodeJwtHandle();
-  modal.appendChild(el("div", { class: "label", style: "padding:8px 0; border-top:1px solid var(--line); margin-top:4px;" },
-    handle ? `Signed in` : ""));
+  if (state.myHandle) {
+    modal.appendChild(el("div", { class: "label", style: "padding:8px 0; border-top:1px solid var(--line); margin-top:4px;" }, `Signed in as @${state.myHandle}`));
+  }
+  if (state.blockedPeople && state.blockedPeople.length) {
+    modal.appendChild(el("span", { class: "label" }, "People you blocked"));
+    state.blockedPeople.forEach((b) => {
+      const row = el("div", { style: "display:flex; justify-content:space-between; align-items:center; gap:8px;" });
+      row.appendChild(el("span", { style: "font-size:14px;" }, b.handle ? `@${b.handle}` : `Someone whose post you blocked on ${utc(b.created_at).toLocaleDateString()}`));
+      const un = el("button", { class: "btn-ghost" }, "Unblock");
+      un.addEventListener("click", async () => {
+        try {
+          await api(`/blocks/${b.id}`, { method: "DELETE", token: state.authToken });
+          await loadBlocked();
+          loadFeed();
+        } catch (e) { showToast(e.message); }
+      });
+      row.appendChild(un);
+      modal.appendChild(row);
+    });
+  }
 
   const closeBtn = el("button", { class: "btn-ghost" }, "Close");
   closeBtn.addEventListener("click", () => { state.profileMenuOpen = false; render(); });
   modal.appendChild(closeBtn);
 
   const logoutBtn = el("button", { class: "btn-danger" }, "Log out");
-  logoutBtn.addEventListener("click", () => {
-    if (activeSocket) { activeSocket.close(); activeSocket = null; }
-    posts.length = 0;
-    state.profileMenuOpen = false;
+  logoutBtn.addEventListener("click", clearSession);
+  modal.appendChild(logoutBtn);
+
+  const eraseBtn = el("button", { class: "btn-danger" }, "Log out and erase chats from this device");
+  eraseBtn.addEventListener("click", () => {
+    if (!confirm("Erase your chats from this device? Encrypted messages can't be recovered afterwards, even if you log in again.")) return;
+    closeSocket();
+    eraseThisAccountFromDevice();
     clearSession();
   });
-  modal.appendChild(logoutBtn);
+  modal.appendChild(eraseBtn);
 
   backdrop.appendChild(modal);
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) { state.profileMenuOpen = false; render(); } });
   return backdrop;
 }
 
-function decodeJwtHandle() {
-  // Handle isn't in the JWT payload currently (only user id) - this is a
-  // placeholder for a future /auth/me endpoint. Returns null for now.
-  return null;
+async function loadBlocked() {
+  try { state.blockedPeople = await api("/blocks", { token: state.authToken }); render(); }
+  catch (_) { /* the menu still works without the list */ }
+}
+
+async function blockSomeone(target) {
+  if (!confirm("Block this person? You won't see each other's posts or messages. They aren't told.")) return;
+  try {
+    const resp = await api("/blocks", { method: "POST", token: state.authToken, body: target });
+    closeSocket();
+    state.activeThread = null;
+    if (state.screen === "thread") state.screen = state.screenBeforeThread;
+    showToast(resp.message);
+    loadFeed();
+    loadThreads();
+  } catch (e) { showToast(e.message); }
 }
 
 function MessagesScreen() {
@@ -1138,7 +1380,7 @@ function MessagesScreen() {
     const left = el("div", {});
     left.appendChild(el("div", { style: `font-size:14px; ${t.unread ? "font-weight:600;" : ""}` }, `@${t.other_user_handle}`));
     left.appendChild(el("div", { class: "label", style: "margin-top:4px;" },
-      `${t.last_message_from_me ? "You replied" : "They replied"} · ${new Date(t.last_message_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`));
+      `${t.last_message_from_me ? "You replied" : "They replied"} · ${utc(t.last_message_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`));
     row.appendChild(left);
 
     if (t.unread) {
@@ -1155,14 +1397,14 @@ function ThreadScreen() {
   const thread = state.activeThread;
   const wrap = el("div", { style: "display:flex; flex-direction:column; flex:1; min-height:0;" });
   wrap.appendChild(Header("thread", {
-    title: `THREAD / ${thread.id.slice(0, 8).toUpperCase()}`,
-    onBack: () => { state.screen = state.screenBeforeThread; render(); },
+    title: `@${thread.handle}`,
+    onBack: () => { closeSocket(); state.activeThread = null; state.screen = state.screenBeforeThread; render(); loadThreads(); },
   }));
 
   const msgsWrap = el("div", { class: "thread-msgs" });
 
-  if (thread.reported) {
-    msgsWrap.appendChild(el("div", { class: "empty" }, "This thread has been reported. It's frozen for review — the other person can't send new messages."));
+  if (thread.frozen) {
+    msgsWrap.appendChild(el("div", { class: "empty" }, "This conversation has been reported. It's frozen for review, so nobody can send new messages here."));
   }
 
   if (thread.messages.length === 0) {
@@ -1182,10 +1424,12 @@ function ThreadScreen() {
       if (m.media.consumed) {
         chip = el("div", { class: "media-chip consumed" },
           `${m.media.type.toUpperCase()} — VIEWED ${m.media.viewCount || 1}× — DELETED`);
+      } else if (m.from === "me") {
+        chip = el("div", { class: "media-chip consumed" }, `${m.media.type.toUpperCase()} SENT — NOT CLOSED YET`);
       } else if (m.media.nsfw && !m.media.nsfwAcknowledged) {
         chip = el("div", {
           class: "media-chip",
-          style: "border-color:#B23B2E; color:#B23B2E; background:repeating-linear-gradient(45deg,#F7F6F2,#F7F6F2 6px,#EDECE7 6px,#EDECE7 12px);",
+          style: "border-color:var(--danger); color:var(--danger); background:repeating-linear-gradient(45deg,var(--surface),var(--surface) 6px,var(--bg) 6px,var(--bg) 12px);",
         }, `⚠ NSFW ${m.media.type.toUpperCase()} — TAP TO REVEAL`);
         chip.addEventListener("click", () => { m.media.nsfwAcknowledged = true; render(); });
       } else {
@@ -1194,9 +1438,7 @@ function ThreadScreen() {
           try {
             const resp = await api(`/media/${m.media.id}/view`, { method: "POST", token: state.authToken });
             m.media.viewCount = resp.view_count;
-            state.viewerMedia = m.media;
-            state.viewerSignedUrl = resp.signed_url;
-            render();
+            openViewer(m.media, resp.signed_url);
           } catch (e) {
             showToast("Could not open media: " + e.message);
           }
@@ -1205,60 +1447,47 @@ function ThreadScreen() {
       bubble.appendChild(document.createElement("br"));
       bubble.appendChild(chip);
     }
-    bubble.appendChild(el("span", { class: "msg-meta" }, m.time));
+    bubble.appendChild(el("span", { class: "msg-meta" }, utc(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
     msgsWrap.appendChild(bubble);
   });
 
   wrap.appendChild(msgsWrap);
+  setTimeout(() => { msgsWrap.scrollTop = msgsWrap.scrollHeight; });
 
   const composer = el("div", { class: "composer" });
-  const input = el("input", { type: "text", placeholder: thread.reported ? "This thread is frozen." : "Message — end-to-end encrypted" });
-  if (thread.reported) input.setAttribute("disabled", "true");
+  const input = el("input", {
+    type: "text", id: "composer-input", maxlength: "4000", autocomplete: "off",
+    placeholder: thread.frozen ? "This conversation is frozen." : "Message — end-to-end encrypted",
+  });
+  input.value = state.drafts[thread.id] || "";
+  input.addEventListener("input", () => { state.drafts[thread.id] = input.value; });
+  if (thread.frozen) input.setAttribute("disabled", "true");
 
   async function sendTextMessage() {
-    if (thread.reported) return;
-    if (!input.value.trim()) return;
-    const ok = await ensureSocketOpen(thread.id);
-    if (!ok) {
-      showToast("Couldn't reconnect — check your connection and try again.");
-      return;
-    }
-
-    const plaintext = input.value.trim();
-    const rState = threadRatchetStates[thread.id];
-
-    let ciphertextField;
-    if (rState) {
-      const { header, iv, ciphertext } = await rtRatchetEncrypt(rState, plaintext);
-      ciphertextField = JSON.stringify({ header, iv, ciphertext });
-      saveRatchetState(thread.id, rState);
-    } else {
-      // No ratchet session (recipient hasn't published an identity key
-      // yet) - send in the clear rather than silently failing. This
-      // should be rare in practice since keys publish automatically.
-      ciphertextField = plaintext;
-      showToast("Sent unencrypted — recipient hasn't set up encryption yet.");
-    }
-
-    activeSocket.send(JSON.stringify({ ciphertext: ciphertextField, media_id: null }));
-
-    // Optimistic local echo — the real row comes back for the recipient
-    // via their own socket message; our own copy is added here since the
-    // relay only pushes to the *other* participant, not an echo to sender.
-    const localMsg = { id: "local-" + Date.now(), from: "me", text: plaintext, time: nowTime() };
-    thread.messages.push(localMsg);
-    appendLocalMessage(thread.id, localMsg);
+    const text = input.value.trim();
+    if (thread.frozen || thread.sending || !text) return;
+    thread.sending = true;
+    state.drafts[thread.id] = "";
     input.value = "";
-    render();
+    try {
+      await sendToThread(thread.id, { text });
+    } catch (e) {
+      // Put the text back, unless they've started on something else.
+      if (!state.drafts[thread.id]) state.drafts[thread.id] = text;
+      render();
+      showToast(e.message);
+    } finally {
+      thread.sending = false;
+    }
   }
 
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); sendTextMessage(); }
   });
 
-  const mediaBtn = el("button", { class: "icon-btn" }, "＋");
+  const mediaBtn = el("button", { class: "icon-btn", "aria-label": "Attach a file" }, "＋");
   mediaBtn.addEventListener("click", () => {
-    if (thread.reported) return;
+    if (thread.frozen) return;
     state.attachModalOpen = true;
     render();
   });
@@ -1269,7 +1498,7 @@ function ThreadScreen() {
   // widest and puts the attach action between typing and sending rather
   // than leading the row.
   composer.appendChild(input);
-  composer.appendChild(mediaBtn);
+  if (state.mediaTypes.length) composer.appendChild(mediaBtn);
   composer.appendChild(sendBtn);
   wrap.appendChild(composer);
 
@@ -1282,7 +1511,7 @@ function AdminLoginScreen() {
 
   panel.appendChild(el("span", { class: "label" }, "Admin access"));
   panel.appendChild(el("p", { style: "font-size:13px; color:var(--muted); line-height:1.5;" },
-    "This is a separate login from regular LiberChat accounts. Admin credentials are issued out-of-band and are never created through the app."));
+    "This is a separate login from regular LiberChat accounts. Admin accounts are created by another admin."));
 
   const userInput = el("input", { type: "text", placeholder: "Admin username", autocomplete: "off" });
   userInput.style.cssText = "font-family:'IBM Plex Mono',monospace; font-size:16px; padding:12px 16px; min-height:44px; border:1px solid var(--line); background:var(--input-bg);";
@@ -1309,6 +1538,7 @@ function AdminLoginScreen() {
       state.screen = "mod";
       render();
       loadModQueue();
+      loadModEvidence();
     } catch (e) {
       state.adminLoginError = e.message;
       render();
@@ -1318,6 +1548,20 @@ function AdminLoginScreen() {
 
   wrap.appendChild(panel);
   return wrap;
+}
+
+function signOutAdmin() {
+  Object.assign(state, {
+    adminAuthenticated: false, adminToken: null, modSelectedReportId: null, modCaseDetail: null,
+    modQueue: [], modAuditLog: [], modUsers: [], modAdmins: [], modEvidence: [], modTab: "queue", screen: "adminLogin",
+  });
+  render();
+}
+
+async function loadModEvidence() {
+  try { state.modEvidence = await api("/mod/evidence", { token: state.adminToken }); }
+  catch (e) { showToast("Could not load urgent cases: " + e.message); }
+  render();
 }
 
 async function loadModQueue() {
@@ -1372,13 +1616,7 @@ function ModScreen() {
 
   const header = el("header", {});
   const back = el("button", { class: "btn-ghost" }, "← Sign out");
-  back.addEventListener("click", () => {
-    state.adminAuthenticated = false;
-    state.adminToken = null;
-    state.screen = "feed";
-    state.modSelectedReportId = null;
-    render();
-  });
+  back.addEventListener("click", signOutAdmin);
   header.appendChild(back);
   header.appendChild(el("span", { class: "label" }, "MOD CONSOLE"));
 
@@ -1394,9 +1632,10 @@ function ModScreen() {
   wrap.appendChild(header);
 
   const tabs = el("div", { style: "display:flex; border-bottom:1px solid var(--line); flex-wrap:wrap;" });
-  ["queue", "audit", "users", "admins"].forEach((tab) => {
+  ["queue", "urgent", "audit", "users", "admins"].forEach((tab) => {
     const labels = {
       queue: `Queue (${state.modQueue.length})`,
+      urgent: `Urgent (${state.modEvidence.filter((e) => e.status === "pending").length})`,
       audit: `Audit (${state.modAuditLog.length})`,
       users: `Users (${state.modUserTotal})`,
       admins: `Admins (${state.modAdmins.length})`,
@@ -1410,6 +1649,7 @@ function ModScreen() {
       state.modCaseDetail = null;
       render();
       if (tab === "queue") loadModQueue();
+      else if (tab === "urgent") loadModEvidence();
       else if (tab === "audit") loadModAudit();
       else if (tab === "users") loadModUsers();
       else if (tab === "admins") loadModAdmins();
@@ -1433,6 +1673,8 @@ function ModScreen() {
   } else if (state.modTab === "audit") {
     if (state.modAuditLog.length === 0) main.appendChild(el("div", { class: "empty" }, "No resolved cases yet."));
     state.modAuditLog.forEach((r) => main.appendChild(AuditRow(r)));
+  } else if (state.modTab === "urgent") {
+    main.appendChild(UrgentTab());
   } else if (state.modTab === "users") {
     main.appendChild(UsersTab());
   } else if (state.modTab === "admins") {
@@ -1440,6 +1682,34 @@ function ModScreen() {
   }
 
   wrap.appendChild(main);
+  return wrap;
+}
+
+function UrgentTab() {
+  const wrap = el("div", {});
+  wrap.appendChild(el("p", { style: "font-size:13px; color:var(--muted); line-height:1.5; margin-bottom:12px;" },
+    "Cases that a person must report to the authorities. LiberChat doesn't send them for you. File each one (for example at report.cybertip.org), then record the reference here."));
+  if (state.modEvidence.length === 0) wrap.appendChild(el("div", { class: "empty" }, "Nothing urgent."));
+  state.modEvidence.forEach((e) => {
+    const pending = e.status === "pending";
+    const row = el("div", { class: "panel", style: `padding:14px; margin-bottom:10px; border-left:3px solid ${pending ? "var(--danger)" : "var(--line)"};` });
+    row.appendChild(el("div", { class: "label", style: pending ? "color:var(--danger);" : "" }, pending ? "Not reported yet" : `Reported — ${e.filed_reference}`));
+    row.appendChild(el("p", { style: "font-size:13px; margin-top:8px;" }, `${e.handle ? "@" + e.handle : "Unknown account"} · ${e.source === "user_report" ? "from a user report" : "flagged upload"} · ${utc(e.created_at).toLocaleString()}`));
+    row.appendChild(el("p", { style: "font-size:13px; color:var(--muted); margin-top:4px;" }, e.summary || ""));
+    if (pending) {
+      const b = el("button", { class: "btn-danger", style: "margin-top:10px;" }, "I've reported this");
+      b.addEventListener("click", async () => {
+        const reference = prompt("Reference number from the authority:");
+        if (!reference || !reference.trim()) return;
+        try {
+          await api(`/mod/evidence/${e.id}/filed`, { method: "POST", token: state.adminToken, body: { reference: reference.trim() } });
+          loadModEvidence();
+        } catch (err) { showToast(err.message); }
+      });
+      row.appendChild(b);
+    }
+    wrap.appendChild(row);
+  });
   return wrap;
 }
 
@@ -1474,7 +1744,7 @@ function QueueRow(r) {
   row.appendChild(el("p", { style: "font-size:13px; margin-top:8px;" }, r.detail_text || "(no detail provided)"));
   row.appendChild(el("div", { style: "display:flex; justify-content:space-between; margin-top:8px;" }, [
     el("span", { class: "label" }, `reported user: ${r.reported_user_id.slice(0, 8).toUpperCase()}`),
-    el("span", { class: "label" }, new Date(r.created_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })),
+    el("span", { class: "label" }, utc(r.created_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })),
   ]));
   return row;
 }
@@ -1489,10 +1759,25 @@ function CaseDetail(detail, r) {
   ]));
   wrap.appendChild(el("p", { style: "font-size:14px; margin:10px 0; line-height:1.5;" }, r.detail_text || "(no detail provided)"));
 
+  if (detail.post) {
+    wrap.appendChild(el("span", { class: "label" }, `Reported post — ${detail.post.location_label || "no location"}`));
+    wrap.appendChild(el("p", { style: "font-size:14px; line-height:1.5; padding:10px 12px; margin:6px 0 10px; background:var(--bg); white-space:pre-wrap; overflow-wrap:anywhere;" }, detail.post.body_text));
+  }
+  if (detail.conversation) {
+    wrap.appendChild(el("span", { class: "label" }, "Conversation, as the reporter's screen showed it"));
+    const log = el("div", { style: "background:var(--bg); padding:10px 12px; margin:6px 0 10px; max-height:260px; overflow-y:auto; font-size:13px; line-height:1.6; overflow-wrap:anywhere;" });
+    if (!detail.conversation.length) log.appendChild(el("p", {}, "(no messages)"));
+    detail.conversation.forEach((m) => {
+      log.appendChild(el("p", {}, `${m.sender === "reported" ? "@" + detail.reported_user.handle : "Reporter"}: ${m.text || ""}${m.media_type ? ` [${m.media_type}]` : ""}`));
+    });
+    wrap.appendChild(log);
+    if (detail.held_media_count) wrap.appendChild(el("p", { class: "label", style: "margin-bottom:10px;" }, `${detail.held_media_count} file(s) kept as evidence`));
+  }
+
   const ru = detail.reported_user;
   const meta = el("div", { class: "label", style: "display:flex; flex-direction:column; gap:4px; border-top:1px solid var(--line); border-bottom:1px solid var(--line); padding:10px 0; margin-bottom:10px;" });
   meta.appendChild(el("span", {}, `Reported user: @${ru.handle} (status: ${ru.status})`));
-  meta.appendChild(el("span", {}, `Account created: ${new Date(ru.created_at).toLocaleDateString()}`));
+  meta.appendChild(el("span", {}, `Account created: ${utc(ru.created_at).toLocaleDateString()}`));
   meta.appendChild(el("span", {}, `Strikes: ${ru.strikes}`));
   meta.appendChild(el("span", {}, `Prior reports against this user: ${detail.prior_reports_against_user}`));
   meta.appendChild(el("span", {}, `Prior reports filed by this reporter: ${detail.prior_reports_filed_by_this_reporter}`));
@@ -1513,7 +1798,7 @@ function CaseDetail(detail, r) {
     { key: "remove_and_ban", label: "Remove + ban" },
   ];
   if (sev.text === "TIER 1") {
-    actions.push({ key: "remove_ban_and_report_ncmec", label: "Remove + ban + report to NCMEC", danger: true });
+    actions.push({ key: "remove_ban_and_report_ncmec", label: "Remove + ban + mark for the authorities", danger: true });
   }
 
   const actionGrid = el("div", { style: "display:flex; flex-direction:column; gap:8px;" });
@@ -1534,8 +1819,9 @@ function CaseDetail(detail, r) {
         state.modSelectedReportId = null;
         state.modCaseDetail = null;
         render();
-        showToast(a.danger ? "Case closed — routed to NCMEC review" : "Case closed");
+        showToast(a.danger ? "Banned. Now report it: see the Urgent tab." : "Case closed");
         loadModQueue();
+        loadModEvidence();
       } catch (e) {
         errorMsg.textContent = e.message;
         errorMsg.style.display = "block";
@@ -1556,7 +1842,7 @@ function AuditRow(r) {
   const row = el("div", { class: "panel", style: "padding:14px; margin-bottom:10px;" });
   row.appendChild(el("div", { style: "display:flex; justify-content:space-between;" }, [
     el("span", { class: "label" }, r.id.slice(0, 8).toUpperCase()),
-    el("span", { class: "label" }, r.resolved_at ? new Date(r.resolved_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : ""),
+    el("span", { class: "label" }, r.resolved_at ? utc(r.resolved_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : ""),
   ]));
   row.appendChild(el("p", { style: "font-size:13px; margin-top:8px;" }, `Action: ${(r.mod_action || "").replace(/_/g, " ")}`));
   row.appendChild(el("p", { style: "font-size:13px; color:var(--muted); margin-top:4px;" }, `Note: ${r.mod_note || ""}`));
@@ -1580,7 +1866,7 @@ function UsersTab() {
       el("span", { class: "label", style: isBanned ? "color:var(--danger);" : "" }, u.status.toUpperCase()),
     ]));
     row.appendChild(el("div", { class: "label", style: "margin-top:6px;" },
-      `Joined ${new Date(u.created_at).toLocaleDateString()} · ${u.strikes} strike(s) · ${u.report_count} report(s) filed against them`));
+      `Joined ${utc(u.created_at).toLocaleDateString()} · ${u.strikes} strike(s) · ${u.report_count} report(s) filed against them`));
 
     const actions = el("div", { style: "display:flex; gap:8px; margin-top:10px;" });
 
@@ -1657,17 +1943,70 @@ function AdminsTab() {
       el("span", { class: "label" }, a.is_active ? "ACTIVE" : "DISABLED"),
     ]));
     row.appendChild(el("div", { class: "label", style: "margin-top:6px;" },
-      `Created ${new Date(a.created_at).toLocaleDateString()} · Last login: ${a.last_login_at ? new Date(a.last_login_at).toLocaleString() : "never"}`));
+      `Created ${utc(a.created_at).toLocaleDateString()} · Last login: ${a.last_login_at ? utc(a.last_login_at).toLocaleString() : "never"}`));
+    if (!a.is_me) {
+      const b = el("button", { class: a.is_active ? "btn-danger" : "btn-ghost", style: "margin-top:10px;" }, a.is_active ? "Disable" : "Enable");
+      b.addEventListener("click", async () => {
+        if (a.is_active && !confirm(`Disable ${a.username}? They'll be signed out and can't log in.`)) return;
+        try {
+          showToast((await api(`/admin/${a.id}/active`, { method: "POST", token: state.adminToken, body: { is_active: !a.is_active } })).message);
+          loadModAdmins();
+        } catch (e) { showToast(e.message); }
+      });
+      row.appendChild(b);
+    }
     wrap.appendChild(row);
   });
+
+  const pw = el("div", { class: "panel", style: "padding:16px; margin-top:16px; display:flex; flex-direction:column; gap:8px;" });
+  pw.appendChild(el("span", { class: "label" }, "Change your password"));
+  const current = field("password", "Current password", { autocomplete: "current-password" });
+  const next = field("password", "New password (12+ characters)", { autocomplete: "new-password" });
+  const save = el("button", { class: "btn-secondary" }, "Change password");
+  save.addEventListener("click", async () => {
+    try {
+      const resp = await api("/admin/password", { method: "POST", token: state.adminToken, body: { current_password: current.value, new_password: next.value } });
+      state.adminToken = resp.access_token;
+      current.value = ""; next.value = "";
+      showToast("Password changed");
+    } catch (e) { showToast(e.message); }
+  });
+  [current, next, save].forEach((x) => pw.appendChild(x));
+  wrap.appendChild(pw);
 
   return wrap;
 }
 
-function nowTime() {
-  const d = new Date();
-  return d.getHours().toString().padStart(2, "0") + ":" + d.getMinutes().toString().padStart(2, "0");
+let viewerHeartbeat = null;
+
+function openViewer(media, url) {
+  state.viewerMedia = media;
+  state.viewerSignedUrl = url;
+  clearInterval(viewerHeartbeat);
+  viewerHeartbeat = setInterval(() => {
+    api(`/media/${media.id}/heartbeat`, { method: "POST", token: state.authToken }).catch(() => {});
+  }, 60000);
+  render();
 }
+
+async function closeViewer() {
+  const media = state.viewerMedia;
+  if (!media) return;
+  clearInterval(viewerHeartbeat);
+  state.viewerMedia = null;
+  state.viewerSignedUrl = null;
+  media.consumed = true;
+  render();
+  try {
+    const resp = await api(`/media/${media.id}/end-session`, { method: "POST", token: state.authToken });
+    showToast(resp.status === "consumed" ? "Deleted from the server" : "Kept while a report is reviewed");
+  } catch (e) {
+    showToast("Couldn't confirm it was deleted. It will be removed within a few minutes.");
+  }
+}
+
+// Switching away from the app counts as leaving the viewer.
+document.addEventListener("visibilitychange", () => { if (document.hidden) closeViewer(); });
 
 function MediaViewer() {
   const media = state.viewerMedia;
@@ -1676,19 +2015,7 @@ function MediaViewer() {
     el("span", { class: "label", style: "color:#888;" }, `${media.type.toUpperCase()} / VIEWED ${media.viewCount}×`),
     (() => {
       const b = el("button", { class: "btn-danger" }, "Close — deletes on exit");
-      b.addEventListener("click", async () => {
-        try {
-          await api(`/media/${media.id}/end-session`, { method: "POST", token: state.authToken });
-        } catch (e) {
-          showToast("Warning: could not confirm deletion — " + e.message);
-        }
-        const msg = state.activeThread.messages.find((m) => m.media && m.media.id === media.id);
-        if (msg) { msg.media.consumed = true; msg.media.viewCount = media.viewCount; }
-        state.viewerMedia = null;
-        state.viewerSignedUrl = null;
-        render();
-        showToast("Media deleted from server");
-      });
+      b.addEventListener("click", closeViewer);
       return b;
     })(),
   ]));
@@ -1698,6 +2025,7 @@ function MediaViewer() {
     try {
       const resp = await api(`/media/${media.id}/view`, { method: "POST", token: state.authToken });
       media.viewCount = resp.view_count;
+      state.viewerSignedUrl = resp.signed_url;
       render();
     } catch (e) {
       showToast("Could not replay: " + e.message);
@@ -1736,10 +2064,19 @@ function ReportModal() {
     { key: "political", backendKey: "other", label: "Political content" },
     { key: "other", backendKey: "other", label: "Other" },
   ];
-  const target = state.reportTarget; // { reportedUserId, postId?, threadId? }
+  const target = state.reportTarget; // { postId } or { threadId }
   const backdrop = el("div", { class: "modal-backdrop" });
   const modal = el("div", { class: "modal" });
-  modal.appendChild(el("span", { class: "label" }, target.threadId ? "Report this thread" : "Report this post"));
+  modal.appendChild(el("span", { class: "label" }, target.threadId ? "Report this conversation" : "Report this post"));
+  if (target.threadId) {
+    modal.appendChild(el("p", { style: "font-size:13px; color:var(--muted); line-height:1.5;" },
+      "Our moderators will get a readable copy of this conversation, up to the last 100 messages. The other person isn't told who reported them."));
+  }
+  const details = document.createElement("textarea");
+  details.placeholder = "Anything else we should know? (optional)";
+  details.maxLength = 2000;
+  details.style.cssText = "font-family:'Inter'; font-size:16px; padding:12px 16px; min-height:70px; border:1px solid var(--line); background:var(--input-bg); color:var(--ink); width:100%;";
+  modal.appendChild(details);
   reasons.forEach((r) => {
     const b = el("button", { class: r.tier1 ? "reason-btn tier1" : "reason-btn" }, r.label);
     b.addEventListener("click", async () => {
@@ -1748,16 +2085,20 @@ function ReportModal() {
           method: "POST",
           token: state.authToken,
           body: {
-            reported_user_id: target.reportedUserId,
             reason: r.backendKey,
+            detail_text: [r.key === "political" ? "Political content" : "", details.value.trim()].filter(Boolean).join(" — ") || null,
             post_id: target.postId || null,
             thread_id: target.threadId || null,
+            snapshot: target.threadId ? state.activeThread.messages.slice(-100).map((m) => ({
+              id: m.id, sender: m.from === "me" ? "reporter" : "reported", text: (m.text || "").slice(0, 8000) || null,
+              media_type: m.media ? m.media.type : null, time: m.createdAt,
+            })) : [],
           },
         });
-        if (target.threadId && state.activeThread) state.activeThread.reported = true;
+        if (target.threadId && state.activeThread) { state.activeThread.frozen = true; closeSocket(); }
         state.reportModalOpen = false;
         render();
-        showToast(r.tier1 ? "Reported — priority review, sender restricted" : "Reported — sent for review");
+        showToast(r.tier1 ? "Reported. This goes to the front of the review queue." : "Reported. We'll review it.");
         if (!target.threadId) loadFeed(); // post reports refresh the feed in case it's removed quickly
       } catch (e) {
         showToast("Could not file report: " + e.message);
@@ -1778,9 +2119,9 @@ function AttachMediaModal() {
   const modal = el("div", { class: "modal" });
   modal.appendChild(el("span", { class: "label" }, "Attach media — view once"));
   modal.appendChild(el("p", { style: "font-size:13px; color:var(--muted); line-height:1.5;" },
-    "The recipient can view this once. It's permanently deleted the moment they leave the viewer."));
+    "They can open this once, and it's deleted when they close it. They could still take a screenshot. Files are checked for illegal content, so unlike text they aren't end-to-end encrypted."));
 
-  let selectedType = "image";
+  let selectedType = state.mediaTypes[0];
   let selectedFile = null;   // either a picked File or a recorded Blob
   let mediaRecorder = null;
   let recordedChunks = [];
@@ -1847,7 +2188,7 @@ function AttachMediaModal() {
     }
   }
 
-  ["image", "video", "audio"].forEach((type) => {
+  state.mediaTypes.forEach((type) => {
     const chip = el("button", {
       class: "tag",
       style: `cursor:pointer; padding:10px 14px; ${type === selectedType ? "background:var(--ink); color:var(--surface);" : ""}`,
@@ -1892,20 +2233,8 @@ function AttachMediaModal() {
       form.append("nsfw", markedNsfw ? "true" : "false");
       const uploadResp = await api("/media/upload", { method: "POST", token: state.authToken, body: form, isFormData: true });
 
-      const ok = await ensureSocketOpen(state.activeThread.id);
-      if (!ok) {
-        errorMsg.textContent = "Uploaded, but couldn't reconnect to send it. Try again.";
-        errorMsg.style.display = "block";
-        sendBtn.textContent = "Send";
-        sendBtn.disabled = false;
-        return;
-      }
-
-      activeSocket.send(JSON.stringify({ ciphertext: null, media_id: uploadResp.media_id }));
-      state.activeThread.messages.push({
-        from: "me",
-        time: nowTime(),
-        media: { id: uploadResp.media_id, type: selectedType, nsfw: markedNsfw, nsfwAcknowledged: !markedNsfw, viewCount: 0 },
+      await sendToThread(state.activeThread.id, {
+        media: { id: uploadResp.media_id, type: selectedType, nsfw: markedNsfw, nsfwAcknowledged: true, consumed: false, viewCount: 0 },
       });
       state.attachModalOpen = false;
       render();
@@ -1939,18 +2268,18 @@ function ComposeModal() {
 
   const textarea = document.createElement("textarea");
   textarea.placeholder = "What are you looking for? Be specific about intent — vague posts get fewer responses.";
-  textarea.style.cssText = "font-family:'Inter'; font-size:16px; padding:12px 16px; min-height:100px; border:1px solid #C9C7BC; background:#fff; resize:vertical; width:100%;";
+  textarea.style.cssText = "font-family:'Inter'; font-size:16px; padding:12px 16px; min-height:100px; border:1px solid var(--line); background:var(--input-bg); color:var(--ink); resize:vertical; width:100%;";
   modal.appendChild(textarea);
 
   const locationInput = el("input", { type: "text", placeholder: "Location — neighborhood only, e.g. STONE TOWN" });
-  locationInput.style.cssText = "font-family:'IBM Plex Mono',monospace; font-size:16px; padding:12px 16px; border:1px solid #C9C7BC; background:#fff; width:100%; text-transform:uppercase;";
+  locationInput.style.cssText = "font-family:'IBM Plex Mono',monospace; font-size:16px; padding:12px 16px; border:1px solid var(--line); background:var(--input-bg); color:var(--ink); width:100%; text-transform:uppercase;";
   modal.appendChild(locationInput);
 
   const availableTags = ["CASUAL", "FRIENDS", "ACTIVITY", "SERIOUS", "NSFW", "OTHER"];
   const selectedTags = new Set();
   const tagRow = el("div", { style: "display:flex; gap:6px; flex-wrap:wrap;" });
   availableTags.forEach((tag) => {
-    const chip = el("button", { class: "tag", style: `cursor:pointer; padding:8px 10px; ${tag === "NSFW" ? "border-color:#B23B2E; color:#B23B2E;" : ""}` }, tag);
+    const chip = el("button", { class: "tag", style: `cursor:pointer; padding:8px 10px; ${tag === "NSFW" ? "border-color:var(--danger); color:var(--danger);" : ""}` }, tag);
     chip.addEventListener("click", () => {
       if (selectedTags.has(tag)) {
         selectedTags.delete(tag);
@@ -1966,7 +2295,7 @@ function ComposeModal() {
   });
   modal.appendChild(tagRow);
 
-  const errorMsg = el("span", { class: "label", style: "color:#B23B2E; display:none;" }, "Post text is required.");
+  const errorMsg = el("span", { class: "label", style: "color:var(--danger); display:none;" }, "Post text is required.");
   modal.appendChild(errorMsg);
 
   const submitBtn = el("button", { class: "btn-primary" }, "Post");
@@ -2010,14 +2339,18 @@ function ComposeModal() {
   return backdrop;
 }
 
-function Toast() {
-  return el("div", { class: "toast" }, state.toast);
-}
-
 // Admin console is reachable ONLY via a direct URL (e.g. yourapp.com/#admin),
 // never via any link, button, or nav item inside the regular app. A normal
 // user browsing LiberChat has no path that leads here.
 if (state.darkMode) document.body.classList.add("dark");
+
+// Left over from the earlier version, which mixed accounts and kept an API
+// address that a link could change.
+Object.keys(localStorage)
+  .filter((k) => k === "liberchat_api_base" || k === "liberchat_identity_privkey_jwk" || /^liberchat_(messages|ratchet)_/.test(k))
+  .forEach((k) => localStorage.removeItem(k));
+
+api("/client-config").then((c) => { state.mediaTypes = c.media_types; }).catch(() => {});
 
 if (window.location.hash === "#admin") {
   state.screen = "adminLogin";
@@ -2026,10 +2359,7 @@ if (window.location.hash === "#admin") {
   if (savedToken) {
     state.authToken = savedToken;
     state.screen = "feed";
-    // Fire-and-forget: if the token's expired/invalid, loadFeed's own
-    // error handling will show a toast. A 401 here doesn't auto-log-out
-    // since a transient network hiccup shouldn't silently sign someone
-    // out — they can still navigate normally and retry.
+    api("/auth/me", { token: savedToken }).then((m) => { state.myHandle = m.handle; prepareEncryption(); }).catch(() => {});
     loadFeed();
     loadThreads();
   }

@@ -41,12 +41,15 @@ class Media(Base):
     # for convenience lookups.
     message_id = Column(UUID(as_uuid=True), nullable=True, index=True)
 
+    # Who uploaded it. Only they can attach it to a message.
+    uploader_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True, index=True)
+
     type = Column(Enum(MediaType), nullable=False)
     nsfw = Column(Boolean, default=False)
 
-    # Encrypted object storage key (R2/S3). The object itself is encrypted
-    # client-side before upload (E2EE) — server stores ciphertext bytes and
-    # never holds a usable decryption key.
+    # Object storage key (R2/S3). Media is NOT end-to-end encrypted: the
+    # server has to be able to read it to run the child-safety scan. It is
+    # encrypted in transit and at rest, and deleted once viewed.
     storage_key = Column(String(256), nullable=False)
     duration_seconds = Column(Integer, nullable=True)  # cap enforced at upload for video/audio
 

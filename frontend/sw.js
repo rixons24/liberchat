@@ -1,44 +1,32 @@
-// LiberChat service worker — app-shell caching only.
-//
-// IMPORTANT: this intentionally does NOT cache anything from /api/*,
-// message content, or media responses. Caching those would directly
-// undermine the view-once/disappearing-media model (a cached copy is
-// a copy that didn't actually disappear). Only the static shell
-// (HTML/CSS/JS/icons/manifest) is cached, purely so the app installs
-// and its chrome loads instantly — not for offline messaging.
+// Lets LiberChat be installed and open when the connection is poor.
+// The network always comes first, so a fix reaches people straight away.
+// Messages, media and API answers are never cached.
 
-const CACHE_NAME = "liberchat-shell-v1";
-const SHELL_ASSETS = [
-  "./index.html",
-  "./manifest.json",
-  "./icon-192.png",
-  "./icon-512.png",
-];
+const CACHE_NAME = "liberchat-shell-v2";
+const SHELL_ASSETS = ["./", "./index.html", "./manifest.json", "./icon-192.png", "./icon-512.png"];
+const SHELL_URLS = new Set(SHELL_ASSETS.map((a) => new URL(a, self.location).pathname));
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS))
-  );
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)));
   self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
-  );
+  event.waitUntil(caches.keys().then((keys) =>
+    Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))));
   self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-
-  // Never intercept API calls, media, or anything not part of the static shell.
-  if (url.pathname.startsWith("/api/")) return;
-  if (!SHELL_ASSETS.some((asset) => url.pathname.endsWith(asset.replace("./", "")))) return;
-
+  if (event.request.method !== "GET" || url.origin !== self.location.origin || !SHELL_URLS.has(url.pathname)) return;
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request))
+    fetch(event.request).then((resp) => {
+      if (resp.ok && !url.search) {
+        const copy = resp.clone();
+        event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)));
+      }
+      return resp;
+    }).catch(() => caches.match(event.request, { ignoreSearch: true }))
   );
 });
