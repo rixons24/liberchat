@@ -25,31 +25,49 @@ async function open(browser, errors, options = {}) {
   return page;
 }
 async function signUp(p, phone, handle) {
-  await btn(p, "Sign up").click();
+  await btn(p, "Place a note").click();
   await p.getByRole("checkbox").check();
   await btn(p, "Continue").click();
-  await p.getByPlaceholder("Phone number", { exact: false }).fill(phone);
-  await p.getByPlaceholder("Handle", { exact: false }).fill(handle);
-  await p.locator("input[type=date]").fill("1991-03-10");
-  await p.getByPlaceholder("Password", { exact: false }).fill("password-1");
-  await btn(p, "Send verification code").click();
-  await p.getByPlaceholder("6-digit code").fill("").then(() => p.getByPlaceholder("6-digit code").fill(codeFor(phone)));
-  await btn(p, "Verify").click();
-  await p.getByText("Liberchat", { exact: true }).waitFor();
+  await p.getByLabel("Phone number").fill(phone);
+  await btn(p, "Continue").click();
+  await p.getByLabel("Handle").fill(handle);
+  await p.getByLabel("Date of birth").fill("1991-03-10");
+  await p.getByLabel("Password").fill("password-1");
+  await btn(p, "Text me the code").click();
+  await p.getByLabel("6-digit code").waitFor();
+  await p.getByLabel("6-digit code").fill(codeFor(phone));
+  await btn(p, "Open the board").click();
+  await onBoard(p);
 }
+const onBoard = (p) => p.getByRole("heading", { name: "Wanted", exact: true }).waitFor();
 async function logIn(p, phone, password) {
   await btn(p, "Log in").click();
-  await p.getByPlaceholder("Phone number").fill(phone);
-  await p.getByPlaceholder("Password").fill(password);
+  await p.getByLabel("Phone number").fill(phone);
+  await p.getByLabel("Password").fill(password);
   await btn(p, "Log in").click();
-  await p.getByText("Liberchat", { exact: true }).waitFor();
+  await onBoard(p);
 }
+const tab = async (p, name) => {
+  const composer = p.locator("#composer-input"); // chats have no bottom bar
+  if (await composer.count()) await back(p);
+  await p.locator(".tabs").getByRole("button", { name }).click();
+};
+const card = (p, body) => p.locator(".note", { hasText: body });
 async function post(p, body) {
-  await btn(p, "New post").click();
-  await p.getByPlaceholder("What are you looking for", { exact: false }).fill(body);
-  await btn(p, "FRIENDS").click();
-  await btn(p, "Post").click();
-  await p.getByText(body).waitFor();
+  await tab(p, "Write");
+  await p.getByLabel("Wanted:").fill(body);
+  await btn(p, "Friends").click();
+  await btn(p, "Radio").click();
+  await p.getByLabel("Area").fill("Fumba");
+  assert.equal(await p.getByLabel("Wanted:").inputValue(), body, "choosing a picture must not wipe the text");
+  await btn(p, "Place note").click();
+  await card(p, body).waitFor();
+}
+async function reply(p, body, text) {
+  await card(p, body).getByRole("button", { name: /^Reply/ }).click();
+  await p.getByLabel("Your message").fill(text);
+  await btn(p, "Send").click();
+  await p.locator(".msg.me", { hasText: text }).waitFor();
 }
 async function send(p, text) {
   await p.locator("#composer-input").fill(text);
@@ -58,18 +76,12 @@ async function send(p, text) {
 }
 const sees = (p, text) => p.locator(".msg.them", { hasText: text }).waitFor({ timeout: 8000 });
 async function openChat(p, handle) {
-  const nav = p.getByRole("button", { name: /^Messages/ }); // absent when already in the inbox
-  const row = p.getByText(`@${handle}`).first();
-  await nav.or(row).first().waitFor();
-  if (await nav.count()) await nav.click();
-  await p.getByText(`@${handle}`).first().click();
+  await tab(p, /^Chats/);
+  await p.locator(".chat", { hasText: handle }).first().click();
   await p.locator("#composer-input").waitFor();
 }
-const back = (p) => p.getByRole("button", { name: "← Back" }).click();
-const toFeed = async (p) => {
-  for (let i = 0; i < 3 && !(await btn(p, "Menu").count()); i++) { await back(p); await p.waitForTimeout(150); }
-  await btn(p, "Menu").waitFor();
-};
+const back = (p) => btn(p, "Back").click();
+const logOut = async (p) => { await tab(p, "You"); await btn(p, "Log out").click(); };
 const shot = (p, n) => SHOTS ? p.screenshot({ path: `${SHOTS}/${n}.png` }) : null;
 
 (async () => {
@@ -95,9 +107,8 @@ const shot = (p, n) => SHOTS ? p.screenshot({ path: `${SHOTS}/${n}.png` }) : nul
     await post(a, POST);
     await shot(a, "feed");
     await j.reload();
-    await j.getByText(POST).click();
-    await j.locator("#composer-input").waitFor();
-    await send(j, "Hi, count me in");
+    await reply(j, POST, "Hi, count me in");
+    await j.locator(".strip", { hasText: POST }).waitFor();
   });
   await step("author reads and replies, both live", async () => {
     await openChat(a, J.handle);
@@ -133,15 +144,12 @@ const shot = (p, n) => SHOTS ? p.screenshot({ path: `${SHOTS}/${n}.png` }) : nul
     await a.locator("#composer-input").fill("");
   });
   await step("a second account on the same browser shares nothing", async () => {
-    await toFeed(a);
-    await btn(a, "Menu").click();
-    await btn(a, "Log out").click();
+    await logOut(a);
     const K = { phone: `+25573${stamp}`, handle: `kidawa${stamp}` };
     await signUp(a, K.phone, K.handle);
     const ids = await a.evaluate(() => Object.keys(localStorage).filter((k) => k.endsWith(":identity")).map((k) => localStorage[k]));
     assert.equal(ids.length, 2); assert.notEqual(ids[0], ids[1]);
-    await btn(a, "Menu").click();
-    await btn(a, "Log out").click();
+    await logOut(a);
     await logIn(a, A.phone, "password-1");
     await openChat(a, J.handle);
     await send(a, "back again"); await sees(j, "back again");
@@ -160,11 +168,9 @@ const shot = (p, n) => SHOTS ? p.screenshot({ path: `${SHOTS}/${n}.png` }) : nul
   const a2 = global.a2;
   await step("both write their first message at once", async () => {
     const other = `Second post ${stamp}`;
-    await toFeed(a2);
     await post(a2, other);
-    await toFeed(j); await j.reload();
-    await j.getByText(other).click(); await j.locator("#composer-input").waitFor();
-    await send(j, "first from juma");
+    await j.reload();
+    await reply(j, other, "first from juma");
     // the author opens it, then both lose their session and write together
     await openChat(a2, J.handle);
     await sees(a2, "first from juma");
@@ -181,9 +187,12 @@ const shot = (p, n) => SHOTS ? p.screenshot({ path: `${SHOTS}/${n}.png` }) : nul
     assert(!/juma|crossing|settled/.test(stored));
   });
   await step("report freezes the chat and gives the moderator a copy", async () => {
-    await btn(a2, "Report").click();
+    await btn(a2, "Report or block").click();
+    await btn(a2, "Report this chat").click();
     await shot(a2, "report");
-    await btn(a2, "Threats or made me feel unsafe").click();
+    await btn(a2, "Threats, or I feel unsafe").click();
+    await a2.getByLabel("Anything else", { exact: false }).fill("said where I live");
+    await btn(a2, "Send report").click();
     await a2.getByText("It's frozen for review", { exact: false }).waitFor();
     if (!process.env.ADMIN_PASSWORD) return;
     const m = await open(browser, errors, { viewport: { width: 1100, height: 900 } });
@@ -202,30 +211,50 @@ const shot = (p, n) => SHOTS ? p.screenshot({ path: `${SHOTS}/${n}.png` }) : nul
     await shot(m, "admins");
   });
   await step("block hides each other, and unblock restores", async () => {
-    await toFeed(j);
-    await j.locator(".post", { hasText: POST }).getByRole("button", { name: "Block" }).click();
-    await j.getByText(POST).waitFor({ state: "detached" });
-    await btn(j, "Menu").click();
-    await j.getByText(`@${A.handle}`).waitFor();
-    await shot(j, "menu");
+    await tab(j, "Notes");
+    await card(j, POST).getByRole("button", { name: /^Report or block/ }).click();
+    await btn(j, "Block this person").click();
+    await btn(j, "Block").click();
+    await card(j, POST).waitFor({ state: "detached" });
+    await tab(j, "You");
+    await j.getByRole("button", { name: /^People you blocked/ }).click();
+    await j.locator(".sheet").getByText(A.handle).waitFor();
     await btn(j, "Unblock").click();
+    await j.getByText("You haven't blocked anyone.").waitFor();
     await btn(j, "Close").click();
-    await j.getByText(POST).waitFor();
+    await tab(j, "Notes");
+    await card(j, POST).waitFor();
+  });
+  await step("filter by type and area, and take a note down", async () => {
+    await btn(j, "Serious").click();
+    await j.getByRole("heading", { name: /anything serious/i }).waitFor();
+    await btn(j, "Friends").click();
+    await card(j, POST).waitFor();
+    await btn(j, "All areas").click();
+    await j.locator(".sheet").getByRole("button", { name: /^Fumba/ }).click();
+    await card(j, POST).waitFor();
+    await tab(a2, "You");
+    await a2.getByRole("button", { name: /^Your notes/ }).click();
+    await card(a2, POST).getByRole("button", { name: "Take down" }).click();
+    await btn(a2, "Take it down").click();
+    await card(a2, POST).waitFor({ state: "detached" });
+    await tab(j, "Notes");
+    await card(j, POST).waitFor({ state: "detached" });
   });
   await step("forgot password", async () => {
-    await btn(j, "Menu").click(); await btn(j, "Log out").click();
-    await btn(j, "Log in").click(); await btn(j, "Forgot password").click();
-    await j.getByPlaceholder("Phone number").fill("0" + J.phone.slice(4));
+    await logOut(j);
+    await btn(j, "Log in").click(); await btn(j, "Forgot your password?").click();
+    await j.getByLabel("Phone number").fill("0" + J.phone.slice(4));
     await btn(j, "Send code").click();
     if (await j.getByText("Please wait 30 seconds", { exact: false }).waitFor({ timeout: 2000 }).then(() => true, () => false)) {
       await j.waitForTimeout(30000);
       await btn(j, "Send code").click();
     }
-    await j.getByPlaceholder("6-digit code").waitFor(); await j.waitForTimeout(400);
-    await j.getByPlaceholder("6-digit code").fill(codeFor(J.phone));
-    await j.getByPlaceholder("New password", { exact: false }).fill("password-2");
+    await j.getByLabel("6-digit code").waitFor(); await j.waitForTimeout(400);
+    await j.getByLabel("6-digit code").fill(codeFor(J.phone));
+    await j.getByLabel("New password").fill("password-2");
     await btn(j, "Save and log in").click();
-    await j.getByText("Liberchat", { exact: true }).waitFor();
+    await onBoard(j);
   });
   assert.deepEqual(errors, []);
   console.log(`\n${done} steps passed, no page errors`);

@@ -1,13 +1,14 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_db, get_current_user
 from app.core.rate_limit import limiter
 from app.models.post import Post, PostStatus
 from app.models.user import User, UserStatus
-from app.schemas.post import PostCreate, PostOut
+from app.schemas.post import AreaOut, PostCreate, PostOut, Tag
 from app.services.blocks import hidden_user_ids
 from app.services.post_rules import problem_with
 
@@ -16,17 +17,13 @@ router = APIRouter()
 
 def _out(post: Post, viewer: User) -> PostOut:
     return PostOut(
-        id=post.id, is_mine=post.author_id == viewer.id, body_text=post.body_text,
+        id=post.id, box_number=post.box_number, picture=post.picture, is_mine=post.author_id == viewer.id, body_text=post.body_text,
         intent_tags=post.intent_tags or [], location_label=post.location_label,
         created_at=post.created_at, expires_at=post.expires_at,
     )
 
 
-@router.get("/feed", response_model=list[PostOut])
-async def get_feed(
-    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
-    limit: int = Query(50, ge=1, le=100),
-):
+def _visible(db: Session, current_user: User):
     query = (
         db.query(Post).join(User, User.id == Post.author_id)
         .filter(
@@ -38,7 +35,35 @@ async def get_feed(
     hidden = hidden_user_ids(db, current_user.id)
     if hidden:
         query = query.filter(Post.author_id.notin_(hidden))
+    return query
+
+
+@router.get("/feed", response_model=list[PostOut])
+async def get_feed(
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+    limit: int = Query(50, ge=1, le=100), tag: Tag | None = None,
+    area: str | None = Query(None, max_length=120), mine: bool = False,
+):
+    query = _visible(db, current_user)
+    if tag:
+        query = query.filter(Post.intent_tags.contains([tag]))
+    if area:
+        query = query.filter(func.lower(Post.location_label) == area.strip().lower())
+    if mine:
+        query = query.filter(Post.author_id == current_user.id)
     return [_out(p, current_user) for p in query.order_by(Post.created_at.desc()).limit(limit).all()]
+
+
+@router.get("/areas", response_model=list[AreaOut])
+async def list_areas(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Areas that have a post up now, busiest first. "NUNGWI" and "Nungwi" count as one."""
+    rows = (
+        _visible(db, current_user).filter(Post.location_label.isnot(None), Post.location_label != "")
+        .with_entities(func.max(Post.location_label), func.count())
+        .group_by(func.lower(Post.location_label)).order_by(func.count().desc(), func.lower(Post.location_label))
+        .limit(100).all()
+    )
+    return [AreaOut(name=name, count=count) for name, count in rows]
 
 
 @router.post("/", response_model=PostOut)
@@ -54,7 +79,7 @@ async def create_post(
         raise HTTPException(status_code=400, detail=problem)
     post = Post(
         author_id=current_user.id, body_text=payload.body_text,
-        intent_tags=payload.intent_tags, location_label=payload.location_label,
+        intent_tags=payload.intent_tags, location_label=payload.location_label, picture=payload.picture,
     )
     db.add(post)
     db.commit()

@@ -2,7 +2,7 @@ import uuid
 import enum
 from datetime import datetime, timedelta
 
-from sqlalchemy import Column, String, DateTime, Text, ForeignKey, Enum
+from sqlalchemy import Column, Integer, Sequence, String, DateTime, Text, ForeignKey, Enum, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, ARRAY
 
 from app.database import Base
@@ -18,12 +18,19 @@ class PostStatus(str, enum.Enum):
 
 class Post(Base):
     __tablename__ = "posts"
+    __table_args__ = (UniqueConstraint("box_number", name="uq_posts_box_number"),)
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
     # Never exposed client-side to other users — only used server-side
     # to route DMs back to the poster.
     author_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
+
+    # What people see instead of a name: "Box 1042". It belongs to the post, not
+    # the person, so it can't be used to link one person's posts together.
+    _box_seq = Sequence("post_box_number_seq", start=1001)
+    box_number = Column(Integer, _box_seq, server_default=_box_seq.next_value(), nullable=False)
+    picture = Column(String(20), nullable=True)
 
     body_text = Column(Text, nullable=False)
     intent_tags = Column(ARRAY(String), default=list)
