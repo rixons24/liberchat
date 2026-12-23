@@ -26,58 +26,41 @@ def get_redis():
     return _redis_client
 
 
-def get_current_user(
-    authorization: str = Header(None),
-    db: Session = Depends(get_db),
-) -> User:
+def _bearer(authorization: str | None) -> str:
     if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header.")
-    token = authorization.split(" ", 1)[1]
-    user_id = decode_access_token(token, expected_type="user")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Invalid or expired token.")
-    user = db.query(User).get(user_id)
+        raise HTTPException(status_code=401, detail="Please log in.")
+    return authorization.split(" ", 1)[1]
+
+
+def user_from_token(db: Session, token: str) -> User | None:
+    decoded = decode_access_token(token, expected_type="user")
+    if not decoded:
+        return None
+    user_id, version = decoded
+    user = db.get(User, user_id)
+    if not user or user.token_version != version:
+        return None
+    return user
+
+
+def get_current_user(authorization: str = Header(None), db: Session = Depends(get_db)) -> User:
+    user = user_from_token(db, _bearer(authorization))
     if not user:
-        raise HTTPException(status_code=401, detail="User not found.")
+        raise HTTPException(status_code=401, detail="Your session has ended. Please log in again.")
     if user.status == UserStatus.banned:
-        raise HTTPException(status_code=403, detail="Account banned.")
+        raise HTTPException(status_code=403, detail="This account has been banned.")
     return user
 
 
-def get_current_moderator(
-    authorization: str = Header(None),
-    db: Session = Depends(get_db),
-) -> AdminUser:
+def get_current_moderator(authorization: str = Header(None), db: Session = Depends(get_db)) -> AdminUser:
     """
-    Entirely separate auth path from get_current_user — a regular
-    consumer account, however trusted, can never satisfy this dependency.
-    Requires a token issued by /admin/login against the admin_users table.
+    Separate from get_current_user: only a token issued by /admin/login for
+    an active row in admin_users is accepted.
     """
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header.")
-    token = authorization.split(" ", 1)[1]
-    admin_id = decode_access_token(token, expected_type="admin")
-    if not admin_id:
-        raise HTTPException(status_code=401, detail="Invalid or expired admin token.")
-    admin = db.query(AdminUser).get(admin_id)
-    if not admin or not admin.is_active:
-        raise HTTPException(status_code=403, detail="Admin access required.")
+    decoded = decode_access_token(_bearer(authorization), expected_type="admin")
+    admin = db.get(AdminUser, decoded[0]) if decoded else None
+    if not admin or admin.token_version != decoded[1]:
+        raise HTTPException(status_code=401, detail="Your admin session has ended. Please sign in again.")
+    if not admin.is_active:
+        raise HTTPException(status_code=403, detail="This admin account is disabled.")
     return admin
-
-
-async def get_current_user_ws(websocket, db: Session):
-    """
-    WebSocket auth: token passed as a query param (?token=...) since
-    WS handshakes can't carry custom Authorization headers from all
-    clients reliably. Swap for a subprotocol-based token if preferred.
-    """
-    token = websocket.query_params.get("token")
-    if not token:
-        return None
-    user_id = decode_access_token(token, expected_type="user")
-    if not user_id:
-        return None
-    user = db.query(User).get(user_id)
-    if not user or user.status == UserStatus.banned:
-        return None
-    return user

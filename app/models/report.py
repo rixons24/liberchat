@@ -2,7 +2,7 @@ import uuid
 import enum
 from datetime import datetime
 
-from sqlalchemy import Column, String, DateTime, Text, ForeignKey, Enum, Boolean
+from sqlalchemy import Column, String, DateTime, Text, ForeignKey, Enum, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, JSONB, ARRAY
 
 from app.database import Base
@@ -80,6 +80,7 @@ class MessageReport(Base):
 
 class Block(Base):
     __tablename__ = "blocks"
+    __table_args__ = (UniqueConstraint("blocker_id", "blocked_id", name="uq_blocks_pair"),)
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     blocker_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)

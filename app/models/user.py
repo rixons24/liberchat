@@ -51,6 +51,8 @@ class User(Base):
     strikes = Column(Integer, default=0)
 
     password_hash = Column(String(256), nullable=False)
+    # Raised on password reset, which makes every older login token invalid.
+    token_version = Column(Integer, default=0, server_default="0", nullable=False)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     last_seen_at = Column(DateTime, default=datetime.utcnow)

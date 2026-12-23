@@ -14,10 +14,9 @@ class ThreadOut(BaseModel):
     post_id: Optional[uuid.UUID]
     user_a_id: uuid.UUID
     user_b_id: uuid.UUID
+    other_user_handle: str
+    frozen: bool
     created_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 class MessageOut(BaseModel):
@@ -28,9 +27,6 @@ class MessageOut(BaseModel):
     media_info: Optional[dict] = None
     created_at: datetime
 
-    class Config:
-        from_attributes = True
-
 
 class ThreadSummaryOut(BaseModel):
     id: uuid.UUID
@@ -39,3 +35,7 @@ class ThreadSummaryOut(BaseModel):
     last_message_from_me: bool
     unread: bool
     reported: bool
+
+
+class IdentityKeyIn(BaseModel):
+    public_key_b64: str

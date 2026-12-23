@@ -26,6 +26,8 @@ from app.models.dm import DMThread, Message
 from app.models.media import Media
 from app.models.report import Report, MessageReport, Block, ThreadRead
 from app.models.banned_contact import BannedContact
+from app.services.csam_response import EvidenceRecord
+from app.services.encryption import IdentityKey
 
 
 def main():
@@ -37,6 +39,10 @@ def main():
 
     if user_count == 0:
         print("No user accounts found - nothing to do.")
+        return
+
+    if db.query(EvidenceRecord).first():
+        print("There are evidence records for the authorities. They must be kept, so nothing was deleted.")
         return
 
     print(f"This will permanently delete {user_count} user account(s) and all their")
@@ -59,6 +65,7 @@ def main():
     db.query(Media).delete()
     db.query(DMThread).delete()
     db.query(Post).delete()
+    db.query(IdentityKey).delete()
 
     if include_banned:
         db.query(BannedContact).delete()

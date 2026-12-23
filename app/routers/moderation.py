@@ -1,178 +1,197 @@
+import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import or_
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
-from sqlalchemy import case
 
 from app.core.deps import get_db, get_current_moderator
-from app.models.report import Report, ReportStatus, TIER_1_REASONS, TIER_2_REASONS
-from app.models.user import User, UserStatus
 from app.models.banned_contact import BannedContact
-from app.models.dm import DMThread
-from app.schemas.moderation import ModerationAction, UserBanRequest
+from app.models.dm import DMThread, Message
+from app.models.media import Media, MediaLifecycleStatus
+from app.models.post import Post, PostStatus
+from app.models.report import (
+    Block, MessageReport, Report, ReportStatus, ThreadRead, TIER_1_REASONS, TIER_2_REASONS,
+)
+from app.models.user import User, UserStatus
+from app.schemas.moderation import EvidenceFiled, ModerationAction, UserBanRequest
+from app.services import media_pipeline
+from app.services.csam_response import EvidenceRecord, record_reported_case
+from app.services.encryption import IdentityKey
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_moderator)])
+
+STRIKES_BEFORE_BAN = 3
 
 
 def _severity_rank(reason):
-    if reason in TIER_1_REASONS:
-        return 0
-    if reason in TIER_2_REASONS:
-        return 1
-    return 2
+    return 0 if reason in TIER_1_REASONS else 1 if reason in TIER_2_REASONS else 2
+
+
+def _ban(db: Session, user: User, reason: str, mod_id) -> None:
+    user.status = UserStatus.banned
+    user.token_version += 1
+    db.execute(
+        insert(BannedContact).values(
+            id=uuid.uuid4(), contact_ref_hash=user.contact_ref_hash, reason=reason,
+            banned_at=datetime.utcnow(), banned_by_mod_id=mod_id,
+        ).on_conflict_do_nothing(index_elements=["contact_ref_hash"])
+    )
 
 
 @router.get("/audit")
-async def get_audit_log(db: Session = Depends(get_db), _mod=Depends(get_current_moderator)):
-    reports = (
-        db.query(Report)
-        .filter(Report.status == ReportStatus.resolved)
-        .order_by(Report.resolved_at.desc())
-        .all()
-    )
-    return reports
+async def get_audit_log(db: Session = Depends(get_db)):
+    return db.query(Report).filter(Report.status == ReportStatus.resolved).order_by(Report.resolved_at.desc()).limit(500).all()
 
 
 @router.get("/queue")
-async def get_queue(db: Session = Depends(get_db), _mod=Depends(get_current_moderator)):
-    reports = (
-        db.query(Report)
-        .filter(Report.status.in_([ReportStatus.open, ReportStatus.under_review]))
-        .all()
-    )
+async def get_queue(db: Session = Depends(get_db)):
+    reports = db.query(Report).filter(Report.status != ReportStatus.resolved).all()
     reports.sort(key=lambda r: (_severity_rank(r.reason), r.created_at))
     return reports
 
 
 @router.get("/case/{report_id}")
-async def get_case(report_id: str, db: Session = Depends(get_db), _mod=Depends(get_current_moderator)):
-    report = db.query(Report).get(report_id)
+async def get_case(report_id: uuid.UUID, db: Session = Depends(get_db)):
+    report = db.get(Report, report_id)
     if not report:
         raise HTTPException(status_code=404, detail="Report not found.")
-
-    reported_user = db.query(User).get(report.reported_user_id)
-    prior_reports_against = (
-        db.query(Report).filter(Report.reported_user_id == report.reported_user_id).count()
-    )
-    prior_reports_filed_by_reporter = (
-        db.query(Report).filter(Report.reporter_id == report.reporter_id).count()
-    )
-
+    user = db.get(User, report.reported_user_id)
+    post = db.get(Post, report.post_id) if report.post_id else None
+    evidence = db.query(MessageReport).filter_by(report_id=report.id).first()
+    held = 0
+    if report.thread_id:
+        held = db.query(Media).join(Message, Message.media_id == Media.id).filter(
+            Message.thread_id == report.thread_id, Media.held_for_report.is_(True)
+        ).count()
     return {
         "report": report,
         "reported_user": {
-            "id": str(reported_user.id),
-            "handle": reported_user.handle,
-            "created_at": reported_user.created_at,
-            "strikes": reported_user.strikes,
-            "status": reported_user.status,
+            "id": str(user.id), "handle": user.handle, "created_at": user.created_at,
+            "strikes": user.strikes, "status": user.status,
         },
-        "prior_reports_against_user": prior_reports_against,
-        "prior_reports_filed_by_this_reporter": prior_reports_filed_by_reporter,
+        "post": {
+            "body_text": post.body_text, "location_label": post.location_label,
+            "intent_tags": post.intent_tags, "status": post.status,
+        } if post else None,
+        "conversation": (evidence.thread_snapshot or {}).get("messages", []) if evidence else None,
+        "held_media_count": held,
+        "prior_reports_against_user": db.query(Report).filter(
+            Report.reported_user_id == user.id, Report.id != report.id).count(),
+        "prior_reports_filed_by_this_reporter": db.query(Report).filter(
+            Report.reporter_id == report.reporter_id, Report.id != report.id).count(),
     }
+
+
+async def _release_held_media(db: Session, report: Report) -> None:
+    """Deletes files kept for this case, once no other open case needs them."""
+    if not report.thread_id:
+        return
+    still_needed = db.query(Report.id).filter(
+        Report.thread_id == report.thread_id, Report.status != ReportStatus.resolved,
+    ).first() or db.query(Report.id).filter(
+        Report.thread_id == report.thread_id, Report.mod_action == "remove_ban_and_report_ncmec",
+    ).first()
+    if still_needed:
+        return
+    for media in db.query(Media).join(Message, Message.media_id == Media.id).filter(
+        Message.thread_id == report.thread_id, Media.held_for_report.is_(True),
+        Media.lifecycle_status != MediaLifecycleStatus.consumed,
+    ).all():
+        await media_pipeline.delete_media(db, media)
 
 
 @router.post("/case/{report_id}/action")
 async def take_action(
-    report_id: str,
-    payload: ModerationAction,
-    db: Session = Depends(get_db),
-    mod=Depends(get_current_moderator),
+    report_id: uuid.UUID, payload: ModerationAction,
+    db: Session = Depends(get_db), mod=Depends(get_current_moderator),
 ):
-    if not payload.note or not payload.note.strip():
-        # Mandatory audit trail — no closing a case without a reason on record.
-        raise HTTPException(status_code=400, detail="A note is required to close a case.")
-
-    report = db.query(Report).get(report_id)
+    report = db.get(Report, report_id)
     if not report:
         raise HTTPException(status_code=404, detail="Report not found.")
+    if report.status == ReportStatus.resolved:
+        raise HTTPException(status_code=409, detail="Someone has already closed this case.")
+    user = db.get(User, report.reported_user_id)
 
-    reported_user = db.query(User).get(report.reported_user_id)
+    if payload.action != "dismiss" and report.post_id:
+        post = db.get(Post, report.post_id)
+        if post:
+            post.status = PostStatus.removed_by_mod
+            post.deleted_at = datetime.utcnow()
+    # A reported conversation is already frozen, and stays that way.
 
-    def _remove_content():
-        """Shared by every action that starts with 'remove_' — actually
-        takes the content down, not just changing the user's status."""
-        if report.post_id:
-            from app.models.post import Post, PostStatus
-            post = db.query(Post).get(report.post_id)
-            if post:
-                post.status = PostStatus.removed_by_mod
-                post.deleted_at = datetime.utcnow()
-        if report.thread_id:
-            thread = db.query(DMThread).get(report.thread_id)
-            if thread:
-                thread.blocked = True
-
-    if payload.action == "dismiss":
-        pass  # no change to user status, no content removed
-
-    elif payload.action == "remove_content":
-        _remove_content()
-
-    elif payload.action == "remove_and_strike":
-        _remove_content()
-        reported_user.strikes += 1
-        if reported_user.strikes >= 3:
-            reported_user.status = UserStatus.banned
-
+    if payload.action == "remove_and_strike":
+        user.strikes = (user.strikes or 0) + 1
+        if user.strikes >= STRIKES_BEFORE_BAN:
+            _ban(db, user, f"{STRIKES_BEFORE_BAN} strikes, last from report {report.id}", mod.id)
     elif payload.action == "remove_and_ban":
-        _remove_content()
-        reported_user.status = UserStatus.banned
-        db.add(BannedContact(
-            contact_ref_hash=reported_user.contact_ref_hash,
-            reason=f"Tier action via report {report.id}: {payload.note[:200]}",
-            banned_by_mod_id=mod.id,
-        ))
-
+        _ban(db, user, f"Report {report.id}: {payload.note[:200]}", mod.id)
     elif payload.action == "remove_ban_and_report_ncmec":
-        _remove_content()
-        reported_user.status = UserStatus.banned
-        db.add(BannedContact(
-            contact_ref_hash=reported_user.contact_ref_hash,
-            reason=f"CSAM - report {report.id}",
-            banned_by_mod_id=mod.id,
-        ))
-        from app.services.csam_response import file_ncmec_report
-        await file_ncmec_report(db, report)
-
-    else:
-        raise HTTPException(status_code=400, detail="Unknown action.")
+        _ban(db, user, f"Child safety, report {report.id}", mod.id)
+        record_reported_case(db, report)
 
     report.status = ReportStatus.resolved
     report.resolved_at = datetime.utcnow()
     report.mod_action = payload.action
     report.mod_note = payload.note
     report.mod_id = mod.id
+    db.flush()
 
+    # Reports suspend people automatically, so closing the last one has to
+    # lift it. Otherwise a false report would silence someone for good.
+    if user.status == UserStatus.suspended_dm:
+        still_open = db.query(Report.id).filter(
+            Report.reported_user_id == user.id, Report.status != ReportStatus.resolved,
+        ).first()
+        flagged_upload = db.query(EvidenceRecord.id).filter_by(
+            uploader_user_id=user.id, ncmec_report_status="pending").first()
+        if not still_open and not flagged_upload:
+            user.status = UserStatus.active
     db.commit()
+
+    await _release_held_media(db, report)
     return {"message": "Case closed.", "action": payload.action}
+
+
+@router.get("/evidence")
+async def list_evidence(db: Session = Depends(get_db)):
+    """Cases a person must report to the authorities. Nothing is sent automatically."""
+    result = []
+    for e in db.query(EvidenceRecord).order_by(EvidenceRecord.created_at.desc()).all():
+        user = db.get(User, e.uploader_user_id) if e.uploader_user_id else None
+        result.append({
+            "id": str(e.id), "source": e.source_type, "reference_id": str(e.reference_id),
+            "handle": user.handle if user else None, "summary": e.scan_result_summary,
+            "status": e.ncmec_report_status, "filed_reference": e.ncmec_report_id,
+            "created_at": e.created_at, "filed_at": e.filed_at,
+        })
+    return result
+
+
+@router.post("/evidence/{evidence_id}/filed")
+async def mark_filed(evidence_id: uuid.UUID, payload: EvidenceFiled, db: Session = Depends(get_db)):
+    record = db.get(EvidenceRecord, evidence_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Not found.")
+    record.ncmec_report_status = "filed"
+    record.ncmec_report_id = payload.reference
+    record.filed_at = datetime.utcnow()
+    db.commit()
+    return {"message": "Marked as filed."}
 
 
 @router.get("/users")
 async def list_users(
-    db: Session = Depends(get_db),
-    _mod=Depends(get_current_moderator),
-    limit: int = 100,
-    offset: int = 0,
+    db: Session = Depends(get_db), limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0),
 ):
-    total = db.query(User).count()
-    users = (
-        db.query(User)
-        .order_by(User.created_at.desc())
-        .limit(limit)
-        .offset(offset)
-        .all()
-    )
+    users = db.query(User).order_by(User.created_at.desc()).limit(limit).offset(offset).all()
     return {
-        "total": total,
+        "total": db.query(User).count(),
         "users": [
             {
-                "id": str(u.id),
-                "handle": u.handle,
-                "status": u.status,
-                "created_at": u.created_at,
-                "strikes": u.strikes,
-                "report_count": u.report_count,
+                "id": str(u.id), "handle": u.handle, "status": u.status, "created_at": u.created_at,
+                "strikes": u.strikes, "report_count": u.report_count,
             }
             for u in users
         ],
@@ -181,75 +200,67 @@ async def list_users(
 
 @router.post("/users/{user_id}/ban")
 async def ban_user(
-    user_id: str,
-    payload: UserBanRequest,
-    db: Session = Depends(get_db),
-    mod=Depends(get_current_moderator),
+    user_id: uuid.UUID, payload: UserBanRequest, db: Session = Depends(get_db), mod=Depends(get_current_moderator),
 ):
-    """Direct ban outside the report-driven flow — for cases where a
-    moderator spots something without a user report existing yet."""
-    if not payload.note or not payload.note.strip():
-        raise HTTPException(status_code=400, detail="A note is required to ban a user.")
-
-    user = db.query(User).get(user_id)
+    user = db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
     if user.status == UserStatus.banned:
         raise HTTPException(status_code=400, detail="User is already banned.")
-
-    user.status = UserStatus.banned
-    db.add(BannedContact(
-        contact_ref_hash=user.contact_ref_hash,
-        reason=f"Direct admin ban: {payload.note[:200]}",
-        banned_by_mod_id=mod.id,
-    ))
+    _ban(db, user, f"Direct admin ban: {payload.note[:200]}", mod.id)
     db.commit()
     return {"message": f"User '{user.handle}' banned."}
 
 
 @router.delete("/users/{user_id}")
-async def delete_user(
-    user_id: str,
-    db: Session = Depends(get_db),
-    _mod=Depends(get_current_moderator),
-):
+async def delete_user(user_id: uuid.UUID, db: Session = Depends(get_db)):
     """
-    Hard delete — permanently removes the account and everything tied to
-    it. Unlike ban, this does NOT add a banned_contacts entry, so the
-    same phone number could sign up again. Use ban for abuse/policy
-    violations; use delete for cleanup (test accounts, GDPR-style
-    erasure requests, etc.).
+    Permanently removes an account and everything tied to it. This does not
+    block the phone number, so use ban for abuse and delete for clean-up.
     """
-    from app.models.post import Post
-    from app.models.dm import DMThread, Message
-    from app.models.media import Media
-    from app.models.report import MessageReport, Block, ThreadRead
-
-    user = db.query(User).get(user_id)
+    user = db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
 
-    thread_ids = [t.id for t in db.query(DMThread.id).filter(
-        (DMThread.user_a_id == user.id) | (DMThread.user_b_id == user.id)
-    ).all()]
+    thread_ids = [t for (t,) in db.query(DMThread.id).filter(
+        or_(DMThread.user_a_id == user.id, DMThread.user_b_id == user.id))]
+    post_ids = [p for (p,) in db.query(Post.id).filter_by(author_id=user.id)]
+    related = db.query(Report).filter(or_(
+        Report.reporter_id == user.id, Report.reported_user_id == user.id,
+        Report.thread_id.in_(thread_ids), Report.post_id.in_(post_ids),
+    )).all()
 
-    if thread_ids:
-        db.query(MessageReport).filter(MessageReport.thread_id.in_(thread_ids)).delete(synchronize_session=False)
-        message_ids = [m.id for m in db.query(Message.id).filter(Message.thread_id.in_(thread_ids)).all()]
-        if message_ids:
-            db.query(Media).filter(Media.message_id.in_(message_ids)).delete(synchronize_session=False)
-        db.query(Message).filter(Message.thread_id.in_(thread_ids)).delete(synchronize_session=False)
-        db.query(ThreadRead).filter(ThreadRead.thread_id.in_(thread_ids)).delete(synchronize_session=False)
-        db.query(DMThread).filter(DMThread.id.in_(thread_ids)).delete(synchronize_session=False)
+    # Deleting an account must never be a way to lose evidence.
+    if any(r.status != ReportStatus.resolved for r in related):
+        raise HTTPException(status_code=409, detail="This account has an open report. Close the case first, or ban instead.")
+    if (
+        db.query(EvidenceRecord.id).filter_by(uploader_user_id=user.id).first()
+        or any(r.mod_action == "remove_ban_and_report_ncmec" for r in related)
+    ):
+        raise HTTPException(status_code=409, detail="This account is linked to a case for the authorities, so its records must be kept.")
 
-    db.query(Report).filter(
-        (Report.reporter_id == user.id) | (Report.reported_user_id == user.id)
-    ).delete(synchronize_session=False)
-    db.query(Block).filter(
-        (Block.blocker_id == user.id) | (Block.blocked_id == user.id)
-    ).delete(synchronize_session=False)
-    db.query(Post).filter_by(author_id=user.id).delete(synchronize_session=False)
+    media = db.query(Media).outerjoin(Message, Message.media_id == Media.id).filter(
+        or_(Media.uploader_id == user.id, Message.thread_id.in_(thread_ids))).all()
+    for item in media:
+        if item.lifecycle_status != MediaLifecycleStatus.consumed:
+            await media_pipeline.delete_media(db, item)
+    media_ids = [m.id for m in media]
+    report_ids = [r.id for r in related]
 
+    def drop(model, *where):
+        db.query(model).filter(*where).delete(synchronize_session=False)
+
+    drop(MessageReport, or_(MessageReport.report_id.in_(report_ids), MessageReport.thread_id.in_(thread_ids)))
+    drop(Report, Report.id.in_(report_ids))
+    drop(Message, Message.thread_id.in_(thread_ids))
+    drop(Media, Media.id.in_(media_ids))
+    drop(ThreadRead, or_(ThreadRead.thread_id.in_(thread_ids), ThreadRead.user_id == user.id))
+    drop(DMThread, DMThread.id.in_(thread_ids))
+    # Other people's chats can point at this user's posts only through the
+    # threads removed above, so the posts are free to go now.
+    drop(Post, Post.author_id == user.id)
+    drop(Block, or_(Block.blocker_id == user.id, Block.blocked_id == user.id))
+    drop(IdentityKey, IdentityKey.user_id == user.id)
     handle = user.handle
     db.delete(user)
     db.commit()
