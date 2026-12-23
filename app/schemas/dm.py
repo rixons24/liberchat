@@ -4,6 +4,8 @@ from typing import Optional
 
 from pydantic import BaseModel
 
+from app.schemas.post import NoteOut
+
 
 class ThreadStartRequest(BaseModel):
     post_id: uuid.UUID
@@ -16,6 +18,7 @@ class ThreadOut(BaseModel):
     user_b_id: uuid.UUID
     other_user_handle: str
     frozen: bool
+    note: Optional[NoteOut] = None
     created_at: datetime
 
 
@@ -35,6 +38,7 @@ class ThreadSummaryOut(BaseModel):
     last_message_from_me: bool
     unread: bool
     reported: bool
+    note: Optional[NoteOut] = None
 
 
 class IdentityKeyIn(BaseModel):

@@ -2,7 +2,7 @@
 // The network always comes first, so a fix reaches people straight away.
 // Messages, media and API answers are never cached.
 
-const CACHE_NAME = "liberchat-shell-v2";
+const CACHE_NAME = "liberchat-shell-v3";
 const SHELL_ASSETS = ["./", "./index.html", "./manifest.json", "./icon-192.png", "./icon-512.png"];
 const SHELL_URLS = new Set(SHELL_ASSETS.map((a) => new URL(a, self.location).pathname));
 

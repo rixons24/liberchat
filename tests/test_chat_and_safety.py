@@ -85,6 +85,50 @@ def test_posts_that_are_fine(person, body):
     assert person("asha").post("/posts/", json={"body_text": body}).status_code == 200
 
 
+def test_box_numbers_pictures_and_length(person):
+    asha = person("asha")
+    first = asha.post("/posts/", json={"body_text": "Coffee?", "picture": "mug", "location_label": "  Stone   Town "}).json()
+    second = asha.post("/posts/", json={"body_text": "Football?"}).json()
+    assert first["picture"] == "mug" and first["location_label"] == "Stone Town"
+    assert second["picture"] is None and second["box_number"] > first["box_number"] > 1000
+    assert asha.post("/posts/", json={"body_text": "x", "picture": "gun"}).status_code == 422
+    assert asha.post("/posts/", json={"body_text": "x" * 240}).status_code == 200
+    assert asha.post("/posts/", json={"body_text": "x" * 241}).status_code == 422
+
+
+def test_feed_filters_and_areas(person):
+    asha, juma = person("asha"), person("juma")
+    for body, tag, area in [("a", "CASUAL", "NUNGWI"), ("b", "SERIOUS", "Nungwi"), ("c", "CASUAL", "Fumba"), ("d", "OTHER", None)]:
+        assert asha.post("/posts/", json={"body_text": body, "intent_tags": [tag], "location_label": area}).status_code == 200
+    seen = lambda who, q: sorted(p["body_text"] for p in who.get(f"/posts/feed?{q}").json())
+    assert seen(juma, "tag=CASUAL") == ["a", "c"]
+    assert seen(juma, "area=nungwi") == ["a", "b"]
+    assert seen(juma, "area=nungwi&tag=SERIOUS") == ["b"]
+    assert seen(juma, "mine=true") == [] and seen(asha, "mine=true") == ["a", "b", "c", "d"]
+    assert juma.get("/posts/feed?tag=NONSENSE").status_code == 422
+    areas = juma.get("/posts/areas").json()
+    assert [(a["name"].lower(), a["count"]) for a in areas] == [("nungwi", 2), ("fumba", 1)]
+
+
+def test_areas_leave_out_people_you_blocked(person):
+    asha, juma = person("asha"), person("juma")
+    post = asha.publish()
+    assert juma.post("/blocks", json={"post_id": post}).status_code == 200
+    assert juma.get("/posts/areas").json() == []
+
+
+def test_chat_shows_the_note_until_it_is_gone(person):
+    asha, juma = person("asha"), person("juma")
+    post = asha.publish("Chess tonight?")
+    thread = juma.answer(post)
+    note = juma.get(f"/dm/thread/{thread}").json()["note"]
+    assert note["body_text"] == "Chess tonight?" and note["is_mine"] is False and asha.id not in str(note)
+    assert asha.get(f"/dm/thread/{thread}").json()["note"]["is_mine"] is True
+    assert asha.delete(f"/posts/{post}").status_code == 200
+    gone = juma.get(f"/dm/thread/{thread}").json()["note"]
+    assert gone["body_text"] is None and gone["box_number"] == note["box_number"]
+
+
 # ---- chat ----
 
 def test_messages_reach_the_other_person(client, pair):

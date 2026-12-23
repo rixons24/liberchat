@@ -21,6 +21,7 @@ from app.models.post import Post, PostStatus
 from app.models.report import ThreadRead
 from app.models.user import User, UserStatus
 from app.schemas.dm import IdentityKeyIn, MessageOut, ThreadOut, ThreadStartRequest, ThreadSummaryOut
+from app.schemas.post import NoteOut
 from app.services import encryption, live
 from app.services.blocks import hidden_user_ids, is_blocked_between
 
@@ -54,11 +55,25 @@ def _mark_read(db: Session, thread_id, user_id):
     db.commit()
 
 
+def _note(db: Session, thread: DMThread, user: User) -> NoteOut | None:
+    post = db.get(Post, thread.post_id) if thread.post_id else None
+    if not post:
+        return None
+    # People are told a note is gone after three days or when it's taken down,
+    # so its text goes from the chat then too.
+    up = post.status == PostStatus.active and post.expires_at > datetime.utcnow()
+    return NoteOut(
+        box_number=post.box_number, is_mine=post.author_id == user.id, tags=post.intent_tags or [],
+        picture=post.picture, location_label=post.location_label, body_text=post.body_text if up else None,
+    )
+
+
 def _thread_out(db: Session, thread: DMThread, user: User) -> ThreadOut:
     other = db.get(User, _other_id(thread, user.id))
     return ThreadOut(
         id=thread.id, post_id=thread.post_id, user_a_id=thread.user_a_id, user_b_id=thread.user_b_id,
         other_user_handle=other.handle, frozen=bool(thread.blocked), created_at=thread.created_at,
+        note=_note(db, thread, user),
     )
 
 
@@ -97,6 +112,7 @@ async def list_threads(db: Session = Depends(get_db), current_user: User = Depen
             last_message_from_me=mine,
             unread=not mine and (read is None or last.created_at > read.last_read_at),
             reported=bool(t.blocked),
+            note=_note(db, t, current_user),
         ))
     return result
 
