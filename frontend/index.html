@@ -258,6 +258,11 @@
   .panel { background: var(--surface); border: 3px solid var(--line); border-radius: 6px; }
   .mod header { display: flex; align-items: center; justify-content: space-between; padding: 16px; border-bottom: 3px solid var(--line); }
   .mod main { flex: 1; min-height: 0; padding: 16px; overflow-y: auto; }
+  .cards, .forms { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 14px; align-items: start; }
+  .cards > .empty { grid-column: 1 / -1; } .forms { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 380px)); margin-top: 14px; }
+  .mod .panel .btn-primary, .mod .panel .btn-secondary { width: auto; } .forms .btn-primary, .forms .btn-secondary { align-self: flex-start; }
+  .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .actions button { padding: 8px 6px; } .actions .wide { grid-column: 1 / -1; }
+  @media (min-width: 800px) { .case { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 22px; align-items: start; margin-top: 6px; } .decide { position: sticky; top: 0; } }
   .btn-secondary, .btn-primary, .btn-danger, .btn-ghost { min-height: 44px; padding: 10px 16px; border: 3px solid var(--ink); border-radius: 6px; font-size: 15px; font-weight: 700; color: var(--ink); text-align: center; }
   .btn-primary { background: var(--yellow); color: var(--k); width: 100%; } .btn-danger { border-color: var(--danger); color: var(--danger); } .btn-ghost { border-color: var(--line); } .btn-primary:disabled { opacity: 0.5; }
   .chiplet { border: 3px solid var(--line); border-radius: 6px; padding: 10px 14px; font-weight: 700; font-size: 14px; color: var(--muted); }
@@ -1906,7 +1911,7 @@ function ThreadScreen() {
 
 function AdminLoginScreen() {
   const wrap = el("div", { style: "flex:1; display:flex; align-items:center; padding:24px;" });
-  const panel = el("div", { class: "panel", style: "padding:24px; width:100%; display:flex; flex-direction:column; gap:14px;" });
+  const panel = el("div", { class: "panel", style: "padding:24px; width:100%; max-width:380px; margin:0 auto; display:flex; flex-direction:column; gap:14px;" });
 
   panel.appendChild(el("span", { class: "label" }, "Admin access"));
   panel.appendChild(el("p", { style: "font-size:13px; color:var(--muted); line-height:1.5;" },
@@ -2040,7 +2045,7 @@ function ModScreen() {
       admins: `Admins (${state.modAdmins.length})`,
     };
     const t = el("button", {
-      style: `flex:1; min-width:80px; padding:12px; font-size:14px; font-weight:700; text-align:center; border-bottom:4px solid ${state.modTab === tab ? "var(--accent)" : "transparent"}; color:${state.modTab === tab ? "var(--ink)" : "var(--muted)"};`,
+      style: `flex:1 0 auto; padding:12px 4px; font-size:clamp(12px, 3.4vw, 14px); font-weight:700; text-align:center; border-bottom:4px solid ${state.modTab === tab ? "var(--accent)" : "transparent"}; color:${state.modTab === tab ? "var(--ink)" : "var(--muted)"};`,
     }, labels[tab]);
     t.addEventListener("click", () => {
       state.modTab = tab;
@@ -2158,19 +2163,24 @@ function CaseDetail(detail, r) {
   ]));
   wrap.appendChild(el("p", { style: "font-size:14px; margin:10px 0; line-height:1.5;" }, r.detail_text || "(no detail provided)"));
 
+  // On a computer the decision sits beside the evidence, not under it.
+  const info = el("div", {});
+  const decide = el("div", { class: "decide" });
+  wrap.appendChild(el("div", { class: "case" }, [info, decide]));
+
   if (detail.post) {
-    wrap.appendChild(el("span", { class: "label" }, `Reported post — ${detail.post.location_label || "no location"}`));
-    wrap.appendChild(el("p", { style: "font-size:14px; line-height:1.5; padding:10px 12px; margin:6px 0 10px; background:var(--bg); white-space:pre-wrap; overflow-wrap:anywhere;" }, detail.post.body_text));
+    info.appendChild(el("span", { class: "label" }, `Reported post — ${detail.post.location_label || "no location"}`));
+    info.appendChild(el("p", { style: "font-size:14px; line-height:1.5; padding:10px 12px; margin:6px 0 10px; background:var(--bg); white-space:pre-wrap; overflow-wrap:anywhere;" }, detail.post.body_text));
   }
   if (detail.conversation) {
-    wrap.appendChild(el("span", { class: "label" }, "Conversation, as the reporter's screen showed it"));
+    info.appendChild(el("span", { class: "label" }, "Conversation, as the reporter's screen showed it"));
     const log = el("div", { style: "background:var(--bg); padding:10px 12px; margin:6px 0 10px; max-height:260px; overflow-y:auto; font-size:13px; line-height:1.6; overflow-wrap:anywhere;" });
     if (!detail.conversation.length) log.appendChild(el("p", {}, "(no messages)"));
     detail.conversation.forEach((m) => {
       log.appendChild(el("p", {}, `${m.sender === "reported" ? "@" + detail.reported_user.handle : "Reporter"}: ${m.text || ""}${m.media_type ? ` [${m.media_type}]` : ""}`));
     });
-    wrap.appendChild(log);
-    if (detail.held_media_count) wrap.appendChild(el("p", { class: "label", style: "margin-bottom:10px;" }, `${detail.held_media_count} file(s) kept as evidence`));
+    info.appendChild(log);
+    if (detail.held_media_count) info.appendChild(el("p", { class: "label", style: "margin-bottom:10px;" }, `${detail.held_media_count} file(s) kept as evidence`));
   }
 
   const ru = detail.reported_user;
@@ -2180,15 +2190,15 @@ function CaseDetail(detail, r) {
   meta.appendChild(el("span", {}, `Strikes: ${ru.strikes}`));
   meta.appendChild(el("span", {}, `Prior reports against this user: ${detail.prior_reports_against_user}`));
   meta.appendChild(el("span", {}, `Prior reports filed by this reporter: ${detail.prior_reports_filed_by_this_reporter}`));
-  wrap.appendChild(meta);
+  info.appendChild(meta);
 
   const noteArea = document.createElement("textarea");
   noteArea.placeholder = "Required: note explaining your decision before this case can close.";
   noteArea.style.cssText = "font-size:14px; padding:10px 16px; min-height:70px; border:3px solid var(--line); border-radius:6px; background:var(--input-bg); width:100%; margin-bottom:10px;";
-  wrap.appendChild(noteArea);
+  decide.appendChild(noteArea);
 
   const errorMsg = el("span", { class: "label", style: "color:var(--danger); display:none; margin-bottom:8px;" }, "");
-  wrap.appendChild(errorMsg);
+  decide.appendChild(errorMsg);
 
   const actions = [
     { key: "dismiss", label: "Dismiss" },
@@ -2200,9 +2210,9 @@ function CaseDetail(detail, r) {
     actions.push({ key: "remove_ban_and_report_ncmec", label: "Remove + ban + mark for the authorities", danger: true });
   }
 
-  const actionGrid = el("div", { style: "display:flex; flex-direction:column; gap:8px;" });
+  const actionGrid = el("div", { class: "actions" });
   actions.forEach((a) => {
-    const b = el("button", { class: a.danger ? "btn-danger" : "btn-secondary", style: "width:100%; text-align:center;" }, a.label);
+    const b = el("button", { class: a.danger ? "btn-danger wide" : "btn-secondary" }, a.label);
     b.addEventListener("click", async () => {
       if (!noteArea.value.trim()) {
         errorMsg.textContent = "A note is required to close this case.";
@@ -2228,11 +2238,11 @@ function CaseDetail(detail, r) {
     });
     actionGrid.appendChild(b);
   });
-  wrap.appendChild(actionGrid);
+  decide.appendChild(actionGrid);
 
   const cancel = el("button", { class: "btn-ghost", style: "margin-top:8px;" }, "Close without deciding");
   cancel.addEventListener("click", () => { state.modSelectedReportId = null; state.modCaseDetail = null; render(); });
-  wrap.appendChild(cancel);
+  decide.appendChild(cancel);
 
   return wrap;
 }
@@ -2249,7 +2259,7 @@ function AuditRow(r) {
 }
 
 function UsersTab() {
-  const wrap = el("div", {});
+  const wrap = el("div", { class: "cards" });
 
   if (state.modUsers.length === 0) {
     wrap.appendChild(el("div", { class: "empty" }, "No users yet."));
@@ -2258,7 +2268,7 @@ function UsersTab() {
 
   state.modUsers.forEach((u) => {
     const isBanned = u.status === "banned";
-    const row = el("div", { class: "panel", style: "padding:14px; margin-bottom:10px;" });
+    const row = el("div", { class: "panel", style: "padding:14px;" });
 
     row.appendChild(el("div", { style: "display:flex; justify-content:space-between; align-items:center;" }, [
       el("span", { style: "font-size:14px;" }, `@${u.handle}`),
@@ -2299,8 +2309,12 @@ function UsersTab() {
 
 function AdminsTab() {
   const wrap = el("div", {});
+  const forms = el("div", { class: "forms" });
+  const list = el("div", { class: "cards" });
+  wrap.appendChild(list);
+  wrap.appendChild(forms);
 
-  const createPanel = el("div", { class: "panel", style: "padding:16px; margin-bottom:16px; display:flex; flex-direction:column; gap:8px;" });
+  const createPanel = el("div", { class: "panel", style: "padding:16px; display:flex; flex-direction:column; gap:8px;" });
   createPanel.appendChild(el("span", { class: "label" }, "Add a new admin"));
 
   const newUser = field("text", "Username");
@@ -2328,15 +2342,15 @@ function AdminsTab() {
     }
   });
   createPanel.appendChild(createBtn);
-  wrap.appendChild(createPanel);
+  forms.appendChild(createPanel);
 
   if (state.modAdmins.length === 0) {
-    wrap.appendChild(el("div", { class: "empty" }, "Loading admins..."));
+    list.appendChild(el("div", { class: "empty" }, "Loading admins..."));
     return wrap;
   }
 
   state.modAdmins.forEach((a) => {
-    const row = el("div", { class: "panel", style: "padding:14px; margin-bottom:10px;" });
+    const row = el("div", { class: "panel", style: "padding:14px;" });
     row.appendChild(el("div", { style: "display:flex; justify-content:space-between;" }, [
       el("span", { style: "font-size:14px;" }, a.username),
       el("span", { class: "label" }, a.is_active ? "ACTIVE" : "DISABLED"),
@@ -2354,10 +2368,10 @@ function AdminsTab() {
       });
       row.appendChild(b);
     }
-    wrap.appendChild(row);
+    list.appendChild(row);
   });
 
-  const pw = el("div", { class: "panel", style: "padding:16px; margin-top:16px; display:flex; flex-direction:column; gap:8px;" });
+  const pw = el("div", { class: "panel", style: "padding:16px; display:flex; flex-direction:column; gap:8px;" });
   pw.appendChild(el("span", { class: "label" }, "Change your password"));
   const current = field("password", "Current password", { autocomplete: "current-password" });
   const next = field("password", "New password (12+ characters)", { autocomplete: "new-password" });
@@ -2371,7 +2385,7 @@ function AdminsTab() {
     } catch (e) { showToast(e.message); }
   });
   [current, next, save].forEach((x) => pw.appendChild(x));
-  wrap.appendChild(pw);
+  forms.appendChild(pw);
 
   return wrap;
 }

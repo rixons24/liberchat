@@ -203,12 +203,15 @@ const shot = (p, n) => SHOTS ? p.screenshot({ path: `${SHOTS}/${n}.png` }) : nul
     await m.getByText("THREAT_OR_VIOLENCE", { exact: false }).first().click();
     await m.getByText("settled J1", { exact: false }).waitFor();
     await shot(m, "moderator");
+    await m.setViewportSize({ width: 390, height: 844 }); await shot(m, "moderator-phone"); await m.setViewportSize({ width: 1100, height: 900 });
     await m.getByPlaceholder("Required: note", { exact: false }).fill("checked");
     await btn(m, "Dismiss").click();
     await m.getByText("Queue is empty.").waitFor();
     for (const tab of [/^Urgent/, /^Audit/, /^Users/, /^Admins/]) { await m.getByRole("button", { name: tab }).click(); await m.waitForTimeout(200); }
     await m.getByText("Change your password").waitFor();
     await shot(m, "admins");
+    await m.getByRole("button", { name: /^Users/ }).click(); await shot(m, "users");
+    await m.setViewportSize({ width: 390, height: 844 }); await m.getByRole("button", { name: /^Admins/ }).click(); await m.waitForTimeout(200); await shot(m, "admins-phone");
   });
   await step("block hides each other, and unblock restores", async () => {
     await tab(j, "Notes");
